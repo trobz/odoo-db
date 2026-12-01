@@ -89,7 +89,7 @@ jobs:
   # the spec describes. See tests/fixtures/versions/README.md.
   version-fixtures:
     name: Version fixtures
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -117,5 +117,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run version-fixture shape tests
-        run: uv run python -m pytest tests/test_fixtures.py -q
+      - name: Match PostgreSQL client tools to the service
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+
+      - name: Run version-fixture shape and restore tests
+        run: uv run python -m pytest tests/test_fixtures.py tests/test_restore.py -q

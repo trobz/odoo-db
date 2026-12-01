@@ -24,6 +24,8 @@ app = typer.Typer(no_args_is_help=True)
 def _handle_errors(db_name: str):
     try:
         yield
+    except typer.Exit:
+        raise
     except psycopg.OperationalError as e:
         raw = str(e).strip()
         # Extract the FATAL/ERROR reason from the pg error chain
@@ -1924,12 +1926,33 @@ def dump(
 # ---------------------------------------------------------------------------
 
 
+def _reset_restored_passwords(target: str, role: str | None, password: str | None) -> None:
+    with db.cursor(target) as cur:
+        if role is not None:
+            db.set_role(cur, role)
+        if not db._is_odoo(cur):
+            typer.echo(
+                f"Warning: {target!r} does not look like an Odoo database "
+                "(no ir_module_module table); skipping password reset.",
+                err=True,
+            )
+        else:
+            pwd = password if password else db.generate_password()
+            db.reset_all_user_passwords(cur, pwd)
+            cur.connection.commit()
+            typer.echo(f"Reset all res_users passwords to: {pwd}")
+
+
 @app.command()
 def restore(
     backup_path: Annotated[Path, typer.Argument(metavar="BACKUP")],
     db_name: Annotated[
         str | None,
         typer.Option("--db", help="Target database name (default: derived from backup filename)."),
+    ] = None,
+    role: Annotated[
+        str | None,
+        typer.Option("--role", help="PostgreSQL role to own the restored database and application objects."),
     ] = None,
     force: Annotated[
         bool,
@@ -1956,44 +1979,104 @@ def restore(
 
     target = db_name if db_name is not None else backup_path.stem.replace("-", "_")
 
+    if role == "":
+        typer.echo("Error: --role must not be empty.", err=True)
+        raise typer.Exit(1)
+
+    created = False
+    handed_over = False
+    temporary_role = None
     with _handle_errors(target):
-        with db.admin_connect() as conn, conn.cursor() as cur:
-            if force:
-                db.drop_database_if_exists(cur, target)
-            elif db.db_exists(cur, target):
-                typer.echo(
-                    f"Error: database {target!r} already exists. Use --force to drop it, or --db to choose a name.",
-                    err=True,
-                )
-                raise typer.Exit(1)
-            db.create_database(cur, target)
-
-        typer.echo(f"Restoring {backup_path} -> {target}...")
-        rc = db.run_pg_restore(target, backup_path, jobs=jobs, verbose=verbose)
-        if rc != 0:
-            typer.echo(
-                f"pg_restore exited with code {rc}. The database may be incomplete.",
-                err=True,
-            )
-            if typer.confirm(f"Drop the newly created database {target!r}?", default=False):
-                with db.admin_connect() as conn, conn.cursor() as cur:
+        try:
+            with db.admin_connect() as conn, conn.cursor() as cur:
+                if role is not None:
+                    if not db.role_exists(cur, role):
+                        typer.echo(f"Error: PostgreSQL role {role!r} does not exist.", err=True)
+                        raise typer.Exit(1)
+                    db.check_restore_role(cur, role)
+                privileged_restore = role is not None and db.is_superuser(cur)
+                if force:
                     db.drop_database_if_exists(cur, target)
-                typer.echo(f"Dropped {target}.")
-            raise typer.Exit(rc)
-
-        if reset_passwords:
-            with db.cursor(target) as cur:
-                if not db._is_odoo(cur):
+                elif db.db_exists(cur, target):
                     typer.echo(
-                        f"Warning: {target!r} does not look like an Odoo database "
-                        "(no ir_module_module table); skipping password reset.",
+                        f"Error: database {target!r} already exists. Use --force to drop it, or --db to choose a name.",
                         err=True,
                     )
-                else:
-                    pwd = password if password else db.generate_password()
-                    db.reset_all_user_passwords(cur, pwd)
+                    raise typer.Exit(1)
+                db.create_database(cur, target)
+                created = True
+                if role is not None:
+                    db.revoke_connect(cur, target)
+
+            restore_role = role
+            if role is not None:
+                with db.cursor(target) as cur:
+                    if privileged_restore:
+                        # A fresh ownership namespace keeps REASSIGN OWNED away
+                        # from the operator's other databases and tablespaces.
+                        temporary_role = db.create_restore_role(cur)
+                        restore_role = temporary_role
+                    else:
+                        db.grant_restore_create(cur, target, role)
                     cur.connection.commit()
-                    typer.echo(f"Reset all res_users passwords to: {pwd}")
+
+            typer.echo(f"Restoring {backup_path} -> {target}...")
+            rc = db.run_pg_restore(target, backup_path, jobs=jobs, verbose=verbose, role=restore_role)
+            if rc != 0:
+                typer.echo(f"pg_restore exited with code {rc}. The database may be incomplete.", err=True)
+                # Release before offering DROP DATABASE: ownership must be
+                # transferred in the restored database, which must still exist.
+                if temporary_role is not None:
+                    try:
+                        with db.cursor(target) as cur:
+                            db.release_restore_role(cur, temporary_role)
+                            cur.connection.commit()
+                    except Exception as cleanup_error:
+                        # Keep pg_restore's status; finally retries cleanup and
+                        # reports recovery details if it still cannot finish.
+                        raise typer.Exit(rc) from cleanup_error
+                    temporary_role = None
+                if typer.confirm(f"Drop the newly created database {target!r}?", default=False):
+                    with db.admin_connect() as conn, conn.cursor() as cur:
+                        db.drop_database_if_exists(cur, target)
+                    created = False
+                    typer.echo(f"Dropped {target}.")
+                raise typer.Exit(rc)
+
+            if reset_passwords:
+                _reset_restored_passwords(target, restore_role, password)
+
+            if temporary_role is not None:
+                with db.cursor(target) as cur:
+                    db.release_restore_role(cur, temporary_role, role)
+                    cur.connection.commit()
+                temporary_role = None
+            if role is not None:
+                with db.admin_connect() as conn, conn.cursor() as cur:
+                    db.handover_database(cur, target, role)
+                handed_over = True
+        finally:
+            if temporary_role is not None:
+                try:
+                    with db.cursor(target) as cur:
+                        db.release_restore_role(cur, temporary_role)
+                        cur.connection.commit()
+                except Exception as cleanup_error:
+                    typer.echo(
+                        f"Warning: could not remove temporary NOLOGIN superuser role {temporary_role!r}: "
+                        f"{cleanup_error}. In the restored database, reassign its objects to the operator, "
+                        "then DROP OWNED BY that role and DROP ROLE before recovery.",
+                        err=True,
+                    )
+            if created and role is not None and not handed_over:
+                typer.echo(
+                    f"Database {target!r} was retained without handover; PUBLIC connections remain revoked "
+                    "if isolation succeeded. Inspect the restore errors before making it available. "
+                    "Retry with --force to replace this incomplete copy. To keep it, repair it and "
+                    "verify object ownership and any requested password reset, then run as the operator "
+                    f"on postgres: {db.restore_recovery_sql(target, role)}",
+                    err=True,
+                )
 
     typer.echo(f"Restore complete -> {target}")
 

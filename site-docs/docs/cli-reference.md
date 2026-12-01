@@ -540,6 +540,7 @@ $ odoo-db restore [OPTIONS] BACKUP
 **Options**:
 
 * `--db TEXT`: Target database name (default: derived from backup filename).
+* `--role TEXT`: PostgreSQL role to own the restored database and application objects.
 * `--force / --no-force`: Drop an existing database with the same name before restoring.  \[default: no-force\]
 * `-j, --jobs INTEGER`: Parallel restore jobs.  \[default: 1\]
 * `-v, --verbose`: Pass -v to pg_restore.
