@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v1.32.0 (2026-12-03)
+
+### Bug Fixes
+
+- **restore**: Address ownership handover review feedback
+  ([`2c452f3`](https://github.com/trobz/odoo-db/commit/2c452f3ee3d79ea4b5215533a6d8988f7b6507cb))
+
+### Documentation
+
+- **restore**: Wrap ownership handover prose at 80 columns
+  ([`976c344`](https://github.com/trobz/odoo-db/commit/976c34459c876f8f384ae43ed9c1c05a51122508))
+
+### Features
+
+- **restore**: Support PostgreSQL role ownership and safe handover
+  ([`c97198d`](https://github.com/trobz/odoo-db/commit/c97198dac49d198173f84646ee6e0ee716bb50dd))
+
+
 ## v1.31.2 (2026-11-12)
 
 ### Bug Fixes
