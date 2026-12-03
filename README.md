@@ -167,20 +167,22 @@ reset complete; ownership and PUBLIC CONNECT are then changed in one transaction
 Separate non-superuser Odoo roles cannot connect during restoration; superusers
 and the operator retain access.
 
-Non-superuser operators need permission to SET ROLE and create databases; password
-resets use the restore role explicitly, including with NOINHERIT membership.
-Superuser operators restore under a temporary NOLOGIN superuser role so privileged
-extension statements still work, then transfer its objects to the requested role
-and remove it. Foreign-data wrappers, foreign servers, event triggers, languages
-and subscriptions remain operator-owned for PostgreSQL compatibility. Other
-databases' ownership is untouched. A failure retains isolation and prints recovery instructions; inspect
-and repair the copy before manually handing it over, or retry with `--force`.
-Temporary-role cleanup preserves restored data and returns its objects to the
-operator on failure. Changing the database owner alone does not grant the requested
-role access to those objects: transfer application objects individually in the
-restored database, leaving administrative objects operator-owned, before exposing
-the copy. Avoid blanket `REASSIGN OWNED` from the operator, which can also transfer
-other databases/tablespaces. If cleanup fails (or the process is forcibly killed), the temporary `odoo_db_restore_*` NOLOGIN role may need manual
+Non-superuser operators need permission to SET ROLE and create databases;
+password resets use the restore role explicitly, including with NOINHERIT
+membership. Superuser operators restore under a temporary NOLOGIN superuser role
+so privileged extension statements still work, then transfer its objects to the
+requested role and remove it. Foreign-data wrappers, foreign servers, event
+triggers, languages and subscriptions remain operator-owned for PostgreSQL
+compatibility. Other databases' ownership is untouched. A failure retains
+isolation and prints recovery instructions; inspect and repair the copy before
+manually handing it over, or retry with `--force`. Temporary-role cleanup
+preserves restored data and returns its objects to the operator on failure.
+Changing the database owner alone does not grant the requested role access to
+those objects: transfer application objects individually in the restored
+database, leaving administrative objects operator-owned, before exposing the
+copy. Avoid blanket `REASSIGN OWNED` from the operator, which can also transfer
+other databases/tablespaces. If cleanup fails (or the process is forcibly
+killed), the temporary `odoo_db_restore_*` NOLOGIN role may need manual
 reassignment and removal. Restore subprocess exit codes are preserved.
 
 ## Dev

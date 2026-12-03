@@ -581,20 +581,23 @@ dump won't tell you):
   NOLOGIN SUPERUSER role with no membership grants, preserving privileges needed
   by extensions and administrative dump statements. Only this temporary role's
   objects are reassigned to the requested role; never REASSIGN the operator's
-  objects (that would include other databases/tablespaces). FDWs, foreign servers,
-  event triggers, languages and subscriptions stay operator-owned for compatibility with versions
-  requiring administrative ownership. The temporary role is removed transactionally
-  after reassignment; failures return its objects to the operator and remove it
-  without deleting restored data. A cleanup failure reports the role name and
-  recovery steps; an uncatchable process kill can also leave this NOLOGIN role
-  behind. Database owner + PUBLIC CONNECT handover runs in one transaction.
-  Retained failures report that handover did not happen and provide quoted SQL
-  to expose the database only after repair/ownership/password checks. The message
-  explains that cleanup returns restored objects to the operator and database
-  ownership alone does not grant access: transfer application objects individually,
-  keeping administrative objects operator-owned; never blanket REASSIGN from the
-  operator because shared objects in other databases can change owner too. Retrying with `--force` replaces the incomplete copy. This isolation targets separate non-superuser Odoo
-  roles: superusers and the operator can still connect.
+  objects (that would include other databases/tablespaces). FDWs, foreign
+  servers, event triggers, languages and subscriptions stay operator-owned for
+  compatibility with versions requiring administrative ownership. The temporary
+  role is removed transactionally after reassignment; failures return its
+  objects to the operator and remove it without deleting restored data. A
+  cleanup failure reports the role name and recovery steps; an uncatchable
+  process kill can also leave this NOLOGIN role behind. Database owner + PUBLIC
+  CONNECT handover runs in one transaction. Retained failures report that
+  handover did not happen and provide quoted SQL to expose the database only
+  after repair/ownership/password checks. The message explains that cleanup
+  returns restored objects to the operator and database ownership alone does not
+  grant access: transfer application objects individually, keeping
+  administrative objects operator-owned; never blanket REASSIGN from the
+  operator because shared objects in other databases can change owner too.
+  Retrying with `--force` replaces the incomplete copy. This isolation targets
+  separate non-superuser Odoo roles: superusers and the operator can still
+  connect.
   `_handle_errors` passes `typer.Exit` through, preserving restore exit codes
   and avoiding the stray `Error: 1` after an already-reported validation failure.
 - `bloat` uses a two-tier engine. **Estimate (always):** statistical guess
@@ -684,12 +687,12 @@ documents the CLI for the free-audit landing on `migration.trobz.com`.
   `::test_users_options_parse_without_internal_error` (option parsing raises no
   internal Typer/click error — only a handled `typer.Exit`).
 - `tests/test_restore.py` adds live restore regressions (untrusted extension and
-  foreign server, NOINHERIT reset, PG 16 SET-disabled membership, cleanup and atomic handover).
-  Its live cases skip without a reachable superuser/file_fdw and run alongside
-  `test_fixtures.py` in the PostgreSQL 16 CI job. That job pins PostgreSQL 16
-  client binaries too, on Ubuntu 24.04 where that package is available:
-  newer pg_restore emits `transaction_timeout`, which
-  a 16 server rejects.
+  foreign server, NOINHERIT reset, PG 16 SET-disabled membership, cleanup and
+  atomic handover). Its live cases skip without a reachable superuser/file_fdw
+  and run alongside `test_fixtures.py` in the PostgreSQL 16 CI job. That job
+  pins PostgreSQL 16 client binaries too, on Ubuntu 24.04 where that package is
+  available: newer pg_restore emits `transaction_timeout`, which a 16 server
+  rejects.
 - `version-fixtures` covers the **data-shape** surface the other two don't. It
   runs a `postgres` service and loads the synthetic per-version fixtures
   (`tests/fixtures/versions/`) into throwaway databases, then asserts odoo-db's
