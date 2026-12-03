@@ -206,6 +206,7 @@ def test_live_superuser_extension_restore(live_restore):
     source, target, role, _, backup = live_restore
     with db.cursor(source) as cur:
         cur.execute("CREATE EXTENSION file_fdw")  # untrusted: requires superuser
+        cur.execute('CREATE SERVER "restore server" FOREIGN DATA WRAPPER file_fdw')
     with db.admin_connect() as conn:
         before = conn.execute("SELECT oid, datdba FROM pg_database ORDER BY oid").fetchall()
         roles_before = conn.execute("SELECT rolname FROM pg_roles ORDER BY rolname").fetchall()
@@ -218,6 +219,13 @@ def test_live_superuser_extension_restore(live_restore):
     with db.cursor(target) as cur:
         cur.execute("SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname = 'file_fdw'")
         assert cur.fetchone() == (role,)
+        cur.execute(
+            "SELECT srvowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) "
+            "FROM pg_foreign_server WHERE srvname = 'restore server'"
+        )
+        assert cur.fetchone() == (True,)
+        cur.execute("SELECT has_foreign_data_wrapper_privilege(%s, 'file_fdw', 'USAGE')", (role,))
+        assert cur.fetchone() == (False,)
         cur.execute("SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'res_users'")
         assert cur.fetchone() == (role,)
         cur.execute("SELECT password FROM res_users")
@@ -283,9 +291,16 @@ def test_live_failed_restore_releases_temporary_role(live_restore, monkeypatch):
     result = runner.invoke(app, ["restore", str(backup), "--db", target, "--role", role], input="n\n")
     assert result.exit_code == 7
     assert "retained without handover" in result.output
+    assert "changing the database owner alone does not" in result.output
+    assert "Transfer application objects individually" in result.output
     with db.cursor(target) as cur:
         cur.execute("SELECT password FROM res_users")
         assert cur.fetchone() == ("old",)  # cleanup preserves restored data
+        cur.execute(
+            "SELECT relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) "
+            "FROM pg_class WHERE relname = 'res_users'"
+        )
+        assert cur.fetchone() == (True,)
     with db.admin_connect() as conn:
         assert conn.execute("SELECT rolname FROM pg_roles ORDER BY rolname").fetchall() == roles_before
         assert conn.execute("SELECT has_database_privilege(%s, %s, 'CONNECT')", (role, target)).fetchone() == (False,)

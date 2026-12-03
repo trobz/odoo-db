@@ -4212,9 +4212,11 @@ def release_restore_role(cur: psycopg.Cursor, role: str, owner: str | None = Non
             # PostgreSQL requires superuser ownership for these objects on
             # supported versions. Keep them with the operator, including
             # extension-provided FDWs/languages, before assigning ordinary
-            # objects to the application role.
+            # objects to the application role. Foreign servers also stay with
+            # the operator: the application role may lack USAGE on their FDW.
             for catalog, name_col, owner_col, kind in (
                 ("pg_foreign_data_wrapper", "fdwname", "fdwowner", "FOREIGN DATA WRAPPER"),
+                ("pg_foreign_server", "srvname", "srvowner", "SERVER"),
                 ("pg_event_trigger", "evtname", "evtowner", "EVENT TRIGGER"),
                 ("pg_language", "lanname", "lanowner", "LANGUAGE"),
                 ("pg_subscription", "subname", "subowner", "SUBSCRIPTION"),

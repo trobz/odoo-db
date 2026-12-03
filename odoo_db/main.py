@@ -2073,7 +2073,12 @@ def restore(
                     f"Database {target!r} was retained without handover; PUBLIC connections remain revoked "
                     "if isolation succeeded. Inspect the restore errors before making it available. "
                     "Retry with --force to replace this incomplete copy. To keep it, repair it and "
-                    "verify object ownership and any requested password reset, then run as the operator "
+                    "verify object ownership and any requested password reset. Temporary-role cleanup "
+                    "returns restored objects to the operator; changing the database owner alone does not "
+                    f"give {role!r} access to those objects. Transfer application objects individually in "
+                    "the restored database, keeping administrative objects operator-owned. Avoid blanket "
+                    "REASSIGN OWNED from the operator: it can also transfer other databases/tablespaces. "
+                    "After verifying access, run as the operator "
                     f"on postgres: {db.restore_recovery_sql(target, role)}",
                     err=True,
                 )
