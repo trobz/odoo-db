@@ -59,7 +59,7 @@ odoo-db [OPTIONS] COMMAND [DB]
 | `attachments <db>` | Read-only `ir.attachment` storage audit: repartition (storage location, by-model, mimetype family, size distribution, growth by year, largest files) plus cleanup/archive candidates (uninstalled-model orphans, regenerable asset bundles, duplicate checksums, aged transient, DB-stored bulk). `--validate-orphans` adds dead-`res_id` detection for the heaviest models. Sizes are `file_size` sums (reliable on any backend; payloads never read). Filenames are redacted by default — pass `--include-individual-filenames` (or the global `--include-sensitive-information`) to show them |
 | `prepare-audit <db>` | Bundle summary + modules + `model_owners` + `orphan_tables` + `users_by_year` + stats + not-odoo + `studio_customizations` into `<db>.json` (in the current directory) for `/odoo-dev:audit-db` (`--years N`, `--top N`; `--top 0` means all tables). `orphan_tables` flags tables not owned by any installed module (reason: `uninstalled_module` or `no_ownership_data`). Every table in `stats.tables` and `orphan_tables` carries `functional_group` (first underscore component) for display-time grouping by functional area. `users_by_year` is an aggregate `{year: count}` of active users by `create_date` year — zero PII so the file can ship without an NDA. `users_last_login` is the activity counterpart: `{"by_year": {year: count}, "by_month": {"YYYY-MM": count}, "never": count}` of active users bucketed by their last login (newest `res.users.log` entry), with a `never` bucket for accounts that never logged in — aggregate counts only, same NDA-free contract (`by_year` is derived from the monthly buckets, so the two agree). `studio_customizations` includes custom model list, extended model list, and studio-flagged record counts by type. `customized_records` lists module records last edited by a user other than the system user (`--admin-user LOGIN` excludes more); the editor is identified by `modified_by_id` (user id), and the login (PII) is added as `modified_by` only with the global `--include-sensitive-information` — same for the excluded logins (`customized_records_excluded_ids` always; `customized_records_excluded`, resolved logins only, with the flag). `--admin-user` logins are resolved to user ids (every user holding that login: with `website`, an internal and a portal user can share one) and the scan filters on `write_uid`; a login that matches no user prints a warning on stderr instead of silently excluding nothing. Each entry in `modules` carries `author` and `website` (from the manifest, to tell core, OCA and custom modules apart), `depends` (the module's declared direct dependencies that are installed, sorted, from `ir_module_module_dependency`), `uninstalled_depends` (declared dependencies that aren't installed: manifest changed without `-u`, or addon missing from the addons path) and `dependent_count` (how many installed modules declare it in their own `depends`): together they are the full installed dependency graph, enough to topologically order a migration and to see which standard modules each custom one builds on. The deep attachment audit is intentionally a separate command (`attachments`), not bundled here |
 | `dump <db>` | Dump a database with `pg_dump` custom format (`-Fc`). Writes to `./<db>.pgdump` by default (`--file PATH` to override); `--force` overwrites; `--verbose` streams pg_dump progress |
-| `restore <backup>` | Restore a `pg_dump` file with `pg_restore` (`--no-owner -x`). Target DB defaults to the backup filename stem (`--db NAME` to override); `--force` drops an existing DB first; `--jobs N` parallelises restore; `--verbose` streams pg_restore progress. `--reset-passwords` sets every `res_users.password` to `--password PWD` (or a random 16-char one) after restore, stored as a pbkdf2-sha512 hash like core does (so `check-passwords` doesn't report it as `plaintext`) — only on Odoo DBs, otherwise warns and skips |
+| `restore <backup>` | Restore a `pg_dump` file with `pg_restore` (`--no-owner -x`). Target DB defaults to the backup filename stem (`--db NAME` to override); `--role ROLE` assigns the restored database and application objects to ROLE, validates SET ROLE permission before dropping anything, and delays handover until restore/password reset succeed (see below); `--force` drops an existing DB first; `--jobs N` parallelises restore; `--verbose` streams pg_restore progress. `--reset-passwords` sets every `res_users.password` to `--password PWD` (or a random 16-char one) after restore, stored as a pbkdf2-sha512 hash like core does (so `check-passwords` doesn't report it as `plaintext`) — only on Odoo DBs, otherwise warns and skips |
 
 ## Examples
 
@@ -156,7 +156,32 @@ odoo-db restore /tmp/my_db.pgdump --db my_db_copy --force -j 4
 
 # Restore + reset every res_users password to a random one (prints it)
 odoo-db restore /tmp/my_db.pgdump --db my_db_copy --force --reset-passwords
+
+# Restore owned by a specific non-superuser Odoo instance role
+odoo-db restore /tmp/my_db.pgdump --db my_db_copy --role odoo-myinstance --force
 ```
+
+With `restore --role`, an empty role is rejected. The database stays owned by
+its operator with PUBLIC connections revoked until restoration and any password
+reset complete; ownership and PUBLIC CONNECT are then changed in one transaction.
+Separate non-superuser Odoo roles cannot connect during restoration; superusers
+and the operator retain access.
+
+Non-superuser operators need permission to SET ROLE and create databases; password
+resets use the restore role explicitly, including with NOINHERIT membership.
+Superuser operators restore under a temporary NOLOGIN superuser role so privileged
+extension statements still work, then transfer its objects to the requested role
+and remove it. Foreign-data wrappers, foreign servers, event triggers, languages
+and subscriptions remain operator-owned for PostgreSQL compatibility. Other
+databases' ownership is untouched. A failure retains isolation and prints recovery instructions; inspect
+and repair the copy before manually handing it over, or retry with `--force`.
+Temporary-role cleanup preserves restored data and returns its objects to the
+operator on failure. Changing the database owner alone does not grant the requested
+role access to those objects: transfer application objects individually in the
+restored database, leaving administrative objects operator-owned, before exposing
+the copy. Avoid blanket `REASSIGN OWNED` from the operator, which can also transfer
+other databases/tablespaces. If cleanup fails (or the process is forcibly killed), the temporary `odoo_db_restore_*` NOLOGIN role may need manual
+reassignment and removal. Restore subprocess exit codes are preserved.
 
 ## Dev
 
@@ -168,6 +193,11 @@ make test-fixtures  # Run the per-version DB shape tests (needs a reachable Post
 make docs      # Build the Zensical documentation site (site-docs/)
 make docs-serve  # Serve the docs locally
 ```
+
+SQL helper tests compare composed statements without a live connection, including
+on the oldest supported psycopg versions. Live restore tests need PostgreSQL
+client tools matching the server major version; CI pairs the PostgreSQL 16
+service with the version 16 `pg_dump`/`pg_restore` binaries on Ubuntu 24.04.
 
 ### Per-version fixtures
 

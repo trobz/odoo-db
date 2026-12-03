@@ -4173,8 +4173,97 @@ def db_exists(cur: psycopg.Cursor, name: str) -> bool:
     return cur.fetchone() is not None
 
 
+def role_exists(cur: psycopg.Cursor, role: str) -> bool:
+    cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
+    return cur.fetchone() is not None
+
+
+def set_role(cur: psycopg.Cursor, role: str) -> None:
+    cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+
+
+def check_restore_role(cur: psycopg.Cursor, role: str) -> None:
+    """Exercise SET ROLE itself, including PG 16 membership SET options."""
+    set_role(cur, role)
+    cur.execute("RESET ROLE")
+
+
+def is_superuser(cur: psycopg.Cursor) -> bool:
+    cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+    return bool(_fetch_one(cur)[0])
+
+
+def create_restore_role(cur: psycopg.Cursor) -> str:
+    """Private ownership namespace; no login or membership grants to other users."""
+    role = f"odoo_db_restore_{secrets.token_hex(12)}"
+    cur.execute(sql.SQL("CREATE ROLE {} NOLOGIN SUPERUSER").format(sql.Identifier(role)))
+    return role
+
+
+def release_restore_role(cur: psycopg.Cursor, role: str, owner: str | None = None) -> None:
+    """Transfer only the fresh restore role's objects, never the operator's objects.
+
+    Run in the restored database. On failure, return objects to CURRENT_USER
+    so the temporary privileged role can still be removed without dropping data.
+    """
+    destination = sql.Identifier(owner) if owner is not None else sql.SQL("CURRENT_USER")
+    with cur.connection.transaction():
+        if owner is not None:
+            # PostgreSQL requires superuser ownership for these objects on
+            # supported versions. Keep them with the operator, including
+            # extension-provided FDWs/languages, before assigning ordinary
+            # objects to the application role. Foreign servers also stay with
+            # the operator: the application role may lack USAGE on their FDW.
+            for catalog, name_col, owner_col, kind in (
+                ("pg_foreign_data_wrapper", "fdwname", "fdwowner", "FOREIGN DATA WRAPPER"),
+                ("pg_foreign_server", "srvname", "srvowner", "SERVER"),
+                ("pg_event_trigger", "evtname", "evtowner", "EVENT TRIGGER"),
+                ("pg_language", "lanname", "lanowner", "LANGUAGE"),
+                ("pg_subscription", "subname", "subowner", "SUBSCRIPTION"),
+            ):
+                cur.execute("SELECT to_regclass(%s)", (f"pg_catalog.{catalog}",))
+                if _fetch_one(cur)[0] is None:
+                    continue
+                cur.execute(
+                    sql.SQL(
+                        "SELECT {} FROM pg_catalog.{} WHERE {} = (SELECT oid FROM pg_roles WHERE rolname = %s)"
+                    ).format(sql.Identifier(name_col), sql.Identifier(catalog), sql.Identifier(owner_col)),
+                    (role,),
+                )
+                for (name,) in cur.fetchall():
+                    cur.execute(
+                        sql.SQL("ALTER {} {} OWNER TO CURRENT_USER").format(sql.SQL(kind), sql.Identifier(name))
+                    )
+        cur.execute(sql.SQL("REASSIGN OWNED BY {} TO {}").format(sql.Identifier(role), destination))
+        cur.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+        cur.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+def restore_recovery_sql(name: str, role: str) -> str:
+    # psycopg 3.1 cannot render Identifier without a connection. PostgreSQL
+    # quoted identifiers escape double quotes by doubling them.
+    database = '"' + name.replace('"', '""') + '"'
+    owner = '"' + role.replace('"', '""') + '"'
+    return f"BEGIN; ALTER DATABASE {database} OWNER TO {owner}; GRANT CONNECT ON DATABASE {database} TO PUBLIC; COMMIT;"
+
+
 def create_database(cur: psycopg.Cursor, name: str) -> None:
     cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+
+
+def revoke_connect(cur: psycopg.Cursor, name: str) -> None:
+    cur.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(name)))
+
+
+def grant_restore_create(cur: psycopg.Cursor, name: str, role: str) -> None:
+    cur.execute(sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(sql.Identifier(name), sql.Identifier(role)))
+    cur.execute(sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(sql.Identifier(role)))
+
+
+def handover_database(cur: psycopg.Cursor, name: str, role: str) -> None:
+    with cur.connection.transaction():
+        cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(name), sql.Identifier(role)))
+        cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO PUBLIC").format(sql.Identifier(name)))
 
 
 def drop_database_if_exists(cur: psycopg.Cursor, name: str) -> None:
@@ -4197,13 +4286,21 @@ def run_pg_dump(dbname: str, output: Path, verbose: bool = False) -> None:
     subprocess.run(cmd, check=True)  # noqa: S603
 
 
-def run_pg_restore(dbname: str, backup: Path, jobs: int = 1, verbose: bool = False) -> int:
+def run_pg_restore(
+    dbname: str,
+    backup: Path,
+    jobs: int = 1,
+    verbose: bool = False,
+    role: str | None = None,
+) -> int:
     """Restore `backup` into `dbname`. Returns pg_restore's exit code.
 
     Not raised on non-zero so the caller can decide whether to drop the
     freshly created database.
     """
     cmd = ["pg_restore", "--no-owner", "-x", "-j", str(jobs), "-d", dbname]
+    if role:
+        cmd.extend(["--role", role])
     if verbose:
         cmd.append("-v")
     cmd.append(str(backup))

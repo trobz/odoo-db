@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from datetime import datetime
 
 import psycopg
+import psycopg.sql
 import typer
 from typer.testing import CliRunner
 
@@ -1969,3 +1970,144 @@ def test_queue_job_notify_trigger_and_function_both_recognized():
     # name; recognizing only the trigger reported the function as custom.
     assert "queue_job_notify" in db._RECOGNIZED_TRIGGERS
     assert "queue_job_notify" in db._RECOGNIZED_FUNCTIONS
+
+
+def test_restore_role_sql_helpers():
+    # psycopg 3.1 needs a live connection to render identifiers; compare composition instead.
+    executed: list[psycopg.sql.Composable] = []
+
+    class _FakeCur:
+        @property
+        def connection(self):
+            return self
+
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, query):
+            executed.append(query)
+
+    cur = _FakeCur()
+    db.create_database(cur, "my_db")  # ty: ignore[invalid-argument-type]
+    db.revoke_connect(cur, "my_db")  # ty: ignore[invalid-argument-type]
+    db.grant_restore_create(cur, "my_db", "odoo-myinstance")  # ty: ignore[invalid-argument-type]
+    db.handover_database(cur, "my_db", "odoo-myinstance")  # ty: ignore[invalid-argument-type]
+
+    assert executed == [
+        psycopg.sql.SQL("CREATE DATABASE {}").format(psycopg.sql.Identifier("my_db")),
+        psycopg.sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(psycopg.sql.Identifier("my_db")),
+        psycopg.sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+            psycopg.sql.Identifier("my_db"), psycopg.sql.Identifier("odoo-myinstance")
+        ),
+        psycopg.sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(psycopg.sql.Identifier("odoo-myinstance")),
+        psycopg.sql.SQL("ALTER DATABASE {} OWNER TO {}").format(
+            psycopg.sql.Identifier("my_db"), psycopg.sql.Identifier("odoo-myinstance")
+        ),
+        psycopg.sql.SQL("GRANT CONNECT ON DATABASE {} TO PUBLIC").format(psycopg.sql.Identifier("my_db")),
+    ]
+
+
+def test_run_pg_restore_passes_role_when_given(monkeypatch, tmp_path):
+    calls: list[list[str]] = []
+
+    class _Done:
+        returncode = 0
+
+    def _fake_run(cmd, check=False):
+        calls.append(cmd)
+        return _Done()
+
+    monkeypatch.setattr(db.subprocess, "run", _fake_run)
+    backup = tmp_path / "demo.pgdump"
+
+    assert db.run_pg_restore("demo", backup, jobs=2) == 0
+    assert db.run_pg_restore("demo", backup, jobs=2, role="odoo-demo", verbose=True) == 0
+
+    assert calls == [
+        ["pg_restore", "--no-owner", "-x", "-j", "2", "-d", "demo", str(backup)],
+        ["pg_restore", "--no-owner", "-x", "-j", "2", "-d", "demo", "--role", "odoo-demo", "-v", str(backup)],
+    ]
+
+
+def test_restore_cli_handover_order_with_role(monkeypatch, tmp_path):
+    backup = tmp_path / "demo.pgdump"
+    backup.write_bytes(b"PGDMP")
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def cursor(self):
+            return nullcontext(object())
+
+    class _FakeDbCur:
+        def __init__(self):
+            self.connection = self
+
+        def commit(self):
+            events.append(("commit",))
+
+    events: list[tuple] = []
+
+    monkeypatch.setattr(db, "admin_connect", _FakeConn)
+    monkeypatch.setattr(db, "cursor", lambda dbname: nullcontext(_FakeDbCur()))
+    monkeypatch.setattr(db, "role_exists", lambda cur, role: True)
+    monkeypatch.setattr(db, "check_restore_role", lambda cur, role: events.append(("check_role", role)))
+    monkeypatch.setattr(db, "is_superuser", lambda cur: False)
+    monkeypatch.setattr(db, "db_exists", lambda cur, name: False)
+    monkeypatch.setattr(db, "create_database", lambda cur, name: events.append(("create", name)))
+    monkeypatch.setattr(db, "revoke_connect", lambda cur, name: events.append(("revoke_connect", name)))
+    monkeypatch.setattr(
+        db, "grant_restore_create", lambda cur, name, role: events.append(("grant_restore_create", role))
+    )
+    monkeypatch.setattr(
+        db,
+        "run_pg_restore",
+        lambda dbname, path, jobs=1, verbose=False, role=None: events.append(("pg_restore", dbname, role)) or 0,
+    )
+    monkeypatch.setattr(
+        db,
+        "handover_database",
+        lambda cur, name, role: events.append(("handover", name, role)),
+    )
+
+    result = runner.invoke(app, ["restore", str(backup), "--db", "demo_db", "--role", "odoo-demo"])
+    assert result.exit_code == 0, result.output
+    assert events == [
+        ("check_role", "odoo-demo"),
+        ("create", "demo_db"),
+        ("revoke_connect", "demo_db"),
+        ("grant_restore_create", "odoo-demo"),
+        ("commit",),
+        ("pg_restore", "demo_db", "odoo-demo"),
+        ("handover", "demo_db", "odoo-demo"),
+    ]
+
+
+def test_restore_cli_rejects_unknown_role_before_dropping(monkeypatch, tmp_path):
+    backup = tmp_path / "demo.pgdump"
+    backup.write_bytes(b"PGDMP")
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def cursor(self):
+            return nullcontext(object())
+
+    dropped: list[str] = []
+    monkeypatch.setattr(db, "admin_connect", _FakeConn)
+    monkeypatch.setattr(db, "role_exists", lambda cur, role: False)
+    monkeypatch.setattr(db, "drop_database_if_exists", lambda cur, name: dropped.append(name))
+
+    result = runner.invoke(app, ["restore", str(backup), "--db", "demo_db", "--role", "missing", "--force"])
+    assert result.exit_code == 1
+    assert "does not exist" in result.output
+    assert "Error: 1" not in result.output
+    assert dropped == []
