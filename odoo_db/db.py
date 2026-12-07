@@ -3018,6 +3018,24 @@ def _is_test_mail_catcher(name: str | None, host: str | None) -> bool:
     return any(known in lowered_host for known in _TEST_MAIL_CATCHER_HOSTS)
 
 
+# `_is_test_mail_catcher` as a SQL predicate on `ir_mail_server`, for the
+# neutralization check: same tokens (split on any non-alphanumeric run, on
+# name and host together), same hosts. Built from the constants above so the
+# two cannot drift apart: an exact-host list here once flagged every
+# `mailhog-<env>-<db>` catcher as a live relay, so a copy neutralized the
+# usual way (mail servers repointed at a per-database catcher) could never
+# read as neutralized. The constants are literals from this file, never
+# caller input, which is what makes inlining them safe.
+_TEST_MAIL_CATCHER_SQL = (
+    "(regexp_split_to_array(lower(coalesce(name, '') || ' ' || coalesce(smtp_host, '')), '[^a-z0-9]+')"
+    " && ARRAY["
+    + ", ".join(f"'{marker}'" for marker in sorted(_TEST_MAIL_CATCHER_MARKERS))
+    + "]::text[]"
+    + "".join(f" OR position('{host}' in lower(coalesce(smtp_host, ''))) > 0" for host in _TEST_MAIL_CATCHER_HOSTS)
+    + ")"
+)
+
+
 # The positive counterpart to _TEST_MAIL_CATCHER_MARKERS/_HOSTS: (label,
 # exact hosts, suffixes, allowed ports) for well-known managed relays, so a
 # match is a real production signal rather than just "not flagged as a test
@@ -3918,9 +3936,11 @@ _NEUTRALIZE_SURFACES: tuple[tuple[str, str, str], ...] = (
     # in their place. The stub itself is active by design, and a test
     # catcher accepts mail without ever relaying it, so neither is a way
     # out -- flagging them would only teach the reader to skim the section.
+    # Catchers are recognized as `_is_test_mail_catcher` does, not by exact
+    # host: a per-database `mailhog-<env>-<db>` is still a catcher.
     (
         "ir_mail_server",
-        "active AND coalesce(smtp_host, '') NOT IN ('invalid', 'mailhog', 'mailpit', 'maildev')",
+        "active AND coalesce(smtp_host, '') <> 'invalid' AND NOT " + _TEST_MAIL_CATCHER_SQL,
         "can relay mail to the outside",
     ),
     ("payment_provider", "state NOT IN ('test', 'disabled')", "can charge a real card"),
