@@ -3948,8 +3948,18 @@ _NEUTRALIZE_SURFACES: tuple[tuple[str, str, str], ...] = (
     # the same table before Odoo 16 renamed it -- both are listed because a
     # missing table and a misspelled one look alike to the existence check,
     # so dropping the old name would retire the highest-value row in
-    # silence on every 14/15 database
-    ("payment_acquirer", "state NOT IN ('test', 'disabled')", "can charge a real card"),
+    # silence on every 14/15 database.
+    # Read through to_jsonb because the column itself changed: `state`
+    # (test/enabled/disabled) arrived in 13, Odoo 12 and earlier only have
+    # `environment` (test/prod). Naming `state` outright made the count fail
+    # on 12, and an uncounted surface keeps a clean copy at `partial`.
+    (
+        "payment_acquirer",
+        "coalesce(to_jsonb(payment_acquirer) ->> 'state', "
+        "CASE to_jsonb(payment_acquirer) ->> 'environment' WHEN 'test' THEN 'test' ELSE 'enabled' END) "
+        "NOT IN ('test', 'disabled')",
+        "can charge a real card",
+    ),
     ("iap_account", "account_token NOT LIKE '%+disabled'", "bills the customer's IAP credits"),
     ("fetchmail_server", "active", "still fetches and processes real incoming mail"),
     ("whatsapp_account", "token <> 'dummy_token'", "sends real WhatsApp messages"),

@@ -2162,3 +2162,32 @@ def test_restore_cli_rejects_unknown_role_before_dropping(monkeypatch, tmp_path)
     assert "does not exist" in result.output
     assert "Error: 1" not in result.output
     assert dropped == []
+
+
+@pytest.mark.parametrize(
+    ("columns", "rows", "live"),
+    [
+        # 13+: state
+        ("state text", ["test", "disabled", "enabled"], 1),
+        # 12 and earlier: environment only
+        ("environment text", ["test", "test"], 0),
+        ("environment text", ["test", "prod"], 1),
+    ],
+)
+def test_payment_acquirer_surface_reads_both_schemas(columns, rows, live):
+    """`state` only exists from Odoo 13; on 12 the acquirer says `environment`.
+    Naming `state` outright made the count fail there, and an uncounted
+    surface kept every clean Odoo 12 copy at `partial`."""
+    try:
+        conn = psycopg.connect(dbname="postgres")  # _count_rows needs a transaction
+    except psycopg.OperationalError:
+        pytest.skip("no PostgreSQL server reachable")
+    where = {table: condition for table, condition, _reach in _NEUTRALIZE_SURFACES}["payment_acquirer"]
+    column = columns.split()[0]
+    with conn, conn.cursor() as cur:
+        create = psycopg.sql.SQL("CREATE TEMP TABLE payment_acquirer (id serial, {})")
+        cur.execute(create.format(psycopg.sql.SQL(columns)))
+        insert = psycopg.sql.SQL("INSERT INTO payment_acquirer ({}) VALUES (%s)")
+        for value in rows:
+            cur.execute(insert.format(psycopg.sql.Identifier(column)), (value,))
+        assert _count_rows(cur, "payment_acquirer", where=where) == live
