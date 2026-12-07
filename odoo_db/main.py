@@ -1943,6 +1943,52 @@ def _reset_restored_passwords(target: str, role: str | None, password: str | Non
             typer.echo(f"Reset all res_users passwords to: {pwd}")
 
 
+def _check_restore_role_options(role: str | None, no_handover: bool) -> None:
+    if role == "":
+        typer.echo("Error: --role must not be empty.", err=True)
+        raise typer.Exit(1)
+    if no_handover and role is None:
+        typer.echo("Error: --no-handover needs --role: the role the database is handed over to later.", err=True)
+        raise typer.Exit(1)
+
+
+def _restore_complete(target: str, pending_role: str | None) -> None:
+    """Final message; `pending_role` is set when the handover was left to `odoo-db handover`."""
+    if pending_role is None:
+        typer.echo(f"Restore complete -> {target}")
+        return
+    typer.echo(
+        f"Restore complete -> {target}, not handed over (--no-handover): owned by the operator, CONNECT granted "
+        f"to {pending_role!r} only. Run `odoo-db handover {target} --role {pending_role}` to make it available."
+    )
+
+
+def _release_to_role(target: str, temporary_role: str, role: str | None, grant_create: bool) -> None:
+    """Give the temporary superuser role's objects to `role`, then drop it."""
+    with db.cursor(target) as cur:
+        db.release_restore_role(cur, temporary_role, role)
+        if grant_create and role is not None:
+            # Until the handover the operator owns the database, and on
+            # PostgreSQL 15+ therefore schema public (pg_database_owner):
+            # without these grants an upgrade run as the role could not create
+            # a table or a trusted extension.
+            db.grant_restore_create(cur, target, role)
+        cur.connection.commit()
+
+
+def _offer_drop(target: str, no_input: bool) -> bool:
+    """After a failed pg_restore: drop the new database if the operator says so. Returns True if dropped."""
+    if no_input:
+        typer.echo(f"Keeping {target!r} for inspection (--no-input).", err=True)
+        return False
+    if not typer.confirm(f"Drop the newly created database {target!r}?", default=False):
+        return False
+    with db.admin_connect() as conn, conn.cursor() as cur:
+        db.drop_database_if_exists(cur, target)
+    typer.echo(f"Dropped {target}.")
+    return True
+
+
 @app.command()
 def restore(
     backup_path: Annotated[Path, typer.Argument(metavar="BACKUP")],
@@ -1971,6 +2017,21 @@ def restore(
         str | None,
         typer.Option("--password", "-P", help="Password used with --reset-passwords (default: random 16 chars)."),
     ] = None,
+    no_handover: Annotated[
+        bool,
+        typer.Option(
+            "--no-handover",
+            help="Stop before the handover (needs --role): the database stays owned by the operator, its objects by "
+            "--role, CONNECT granted to --role only, so Odoo does not list it yet. Finish with `odoo-db handover`.",
+        ),
+    ] = False,
+    no_input: Annotated[
+        bool,
+        typer.Option(
+            "--no-input",
+            help="Never prompt: on a pg_restore failure, keep the new database instead of asking whether to drop it.",
+        ),
+    ] = False,
 ):
     """Restore a pg_dump backup into a new database using pg_restore."""
     if not backup_path.exists():
@@ -1979,12 +2040,11 @@ def restore(
 
     target = db_name if db_name is not None else backup_path.stem.replace("-", "_")
 
-    if role == "":
-        typer.echo("Error: --role must not be empty.", err=True)
-        raise typer.Exit(1)
+    _check_restore_role_options(role, no_handover)
 
     created = False
     handed_over = False
+    stopped_before_handover = False
     temporary_role = None
     with _handle_errors(target):
         try:
@@ -1994,7 +2054,8 @@ def restore(
                         typer.echo(f"Error: PostgreSQL role {role!r} does not exist.", err=True)
                         raise typer.Exit(1)
                     db.check_restore_role(cur, role)
-                privileged_restore = role is not None and db.is_superuser(cur)
+                superuser = db.is_superuser(cur)
+                privileged_restore = role is not None and superuser
                 if force:
                     db.drop_database_if_exists(cur, target)
                 elif db.db_exists(cur, target):
@@ -2021,7 +2082,16 @@ def restore(
                     cur.connection.commit()
 
             typer.echo(f"Restoring {backup_path} -> {target}...")
-            rc = db.run_pg_restore(target, backup_path, jobs=jobs, verbose=verbose, role=restore_role)
+            rc = db.run_pg_restore(
+                target,
+                backup_path,
+                jobs=jobs,
+                verbose=verbose,
+                role=restore_role,
+                # A non-superuser cannot comment on the extensions template1 gave
+                # the new database: pg_restore would fail on that statement alone.
+                skip_extension_comments=not superuser,
+            )
             if rc != 0:
                 typer.echo(f"pg_restore exited with code {rc}. The database may be incomplete.", err=True)
                 # Release before offering DROP DATABASE: ownership must be
@@ -2036,25 +2106,24 @@ def restore(
                         # reports recovery details if it still cannot finish.
                         raise typer.Exit(rc) from cleanup_error
                     temporary_role = None
-                if typer.confirm(f"Drop the newly created database {target!r}?", default=False):
-                    with db.admin_connect() as conn, conn.cursor() as cur:
-                        db.drop_database_if_exists(cur, target)
+                if _offer_drop(target, no_input):
                     created = False
-                    typer.echo(f"Dropped {target}.")
                 raise typer.Exit(rc)
 
             if reset_passwords:
                 _reset_restored_passwords(target, restore_role, password)
 
             if temporary_role is not None:
-                with db.cursor(target) as cur:
-                    db.release_restore_role(cur, temporary_role, role)
-                    cur.connection.commit()
+                _release_to_role(target, temporary_role, role, grant_create=no_handover)
                 temporary_role = None
             if role is not None:
                 with db.admin_connect() as conn, conn.cursor() as cur:
-                    db.handover_database(cur, target, role)
-                handed_over = True
+                    if no_handover:
+                        db.grant_connect(cur, target, role)
+                        stopped_before_handover = True
+                    else:
+                        db.handover_database(cur, target, role)
+                        handed_over = True
         finally:
             if temporary_role is not None:
                 try:
@@ -2068,7 +2137,7 @@ def restore(
                         "then DROP OWNED BY that role and DROP ROLE before recovery.",
                         err=True,
                     )
-            if created and role is not None and not handed_over:
+            if created and role is not None and not handed_over and not stopped_before_handover:
                 typer.echo(
                     f"Database {target!r} was retained without handover; PUBLIC connections remain revoked "
                     "if isolation succeeded. Inspect the restore errors before making it available. "
@@ -2083,7 +2152,38 @@ def restore(
                     err=True,
                 )
 
-    typer.echo(f"Restore complete -> {target}")
+    _restore_complete(target, role if stopped_before_handover else None)
+
+
+# ---------------------------------------------------------------------------
+# handover
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def handover(
+    db_name: Annotated[str, typer.Argument(metavar="DB")],
+    role: Annotated[str, typer.Option("--role", help="PostgreSQL role the database is handed over to.")],
+):
+    """Hand a restored database over to its role: owner ROLE, CONNECT to PUBLIC, in one transaction.
+
+    The last step of `restore --role ROLE --no-handover`, run once the copy
+    is neutralized (or upgraded): until then Odoo, which lists only the
+    databases its role owns, does not see it.
+    """
+    if not role:
+        typer.echo("Error: --role must not be empty.", err=True)
+        raise typer.Exit(1)
+    with _handle_errors(db_name), db.admin_connect() as conn, conn.cursor() as cur:
+        if not db.db_exists(cur, db_name):
+            typer.echo(f"Error: database {db_name!r} does not exist.", err=True)
+            raise typer.Exit(1)
+        if not db.role_exists(cur, role):
+            typer.echo(f"Error: PostgreSQL role {role!r} does not exist.", err=True)
+            raise typer.Exit(1)
+        owner = db.database_owner(cur, db_name)
+        db.handover_database(cur, db_name, role)
+    typer.echo(f"Handed over {db_name} to {role} (was owned by {owner}); CONNECT granted to PUBLIC.")
 
 
 # ---------------------------------------------------------------------------

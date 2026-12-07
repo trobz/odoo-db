@@ -598,6 +598,17 @@ dump won't tell you):
   Retrying with `--force` replaces the incomplete copy. This isolation targets
   separate non-superuser Odoo roles: superusers and the operator can still
   connect.
+  `--no-handover` (requires `--role`) replaces the final handover by
+  `grant_connect` (CONNECT to the role only, PUBLIC still revoked; the superuser
+  path also gets `grant_restore_create`, as the non-superuser path already has,
+  since schema public belongs to the database owner on 15+) and skips the
+  "retained without handover" warning on success; `handover DB --role R` is that
+  last step on its own (`handover_database`). `--no-input` skips the drop prompt
+  after a failed pg_restore (`_offer_drop`), keeping the database. When the
+  operator is not a superuser, `run_pg_restore(skip_extension_comments=True)`
+  restores from a `pg_restore -l` list without ` COMMENT - EXTENSION ` entries.
+  `drop_database_if_exists` uses `WITH (FORCE)` on 13+, `pg_terminate_backend`
+  before. `run_pg_dump` writes `<output>.part` and renames on success.
   `_handle_errors` passes `typer.Exit` through, preserving restore exit codes
   and avoiding the stray `Error: 1` after an already-reported validation failure.
 - `bloat` uses a two-tier engine. **Estimate (always):** statistical guess

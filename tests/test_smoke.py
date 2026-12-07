@@ -2066,7 +2066,9 @@ def test_restore_cli_handover_order_with_role(monkeypatch, tmp_path):
     monkeypatch.setattr(
         db,
         "run_pg_restore",
-        lambda dbname, path, jobs=1, verbose=False, role=None: events.append(("pg_restore", dbname, role)) or 0,
+        lambda dbname, path, jobs=1, verbose=False, role=None, skip_extension_comments=False: (
+            events.append(("pg_restore", dbname, role, skip_extension_comments)) or 0
+        ),
     )
     monkeypatch.setattr(
         db,
@@ -2082,7 +2084,8 @@ def test_restore_cli_handover_order_with_role(monkeypatch, tmp_path):
         ("revoke_connect", "demo_db"),
         ("grant_restore_create", "odoo-demo"),
         ("commit",),
-        ("pg_restore", "demo_db", "odoo-demo"),
+        # non-superuser: COMMENT ON EXTENSION entries are left out
+        ("pg_restore", "demo_db", "odoo-demo", True),
         ("handover", "demo_db", "odoo-demo"),
     ]
 

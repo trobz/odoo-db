@@ -9,6 +9,7 @@ import re
 import secrets
 import string
 import subprocess
+import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -4260,6 +4261,17 @@ def grant_restore_create(cur: psycopg.Cursor, name: str, role: str) -> None:
     cur.execute(sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(sql.Identifier(role)))
 
 
+def grant_connect(cur: psycopg.Cursor, name: str, role: str) -> None:
+    """CONNECT for one role only: PUBLIC stays revoked, so Odoo does not list the database yet."""
+    cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(name), sql.Identifier(role)))
+
+
+def database_owner(cur: psycopg.Cursor, name: str) -> str | None:
+    cur.execute("SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (name,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
 def handover_database(cur: psycopg.Cursor, name: str, role: str) -> None:
     with cur.connection.transaction():
         cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(name), sql.Identifier(role)))
@@ -4267,7 +4279,24 @@ def handover_database(cur: psycopg.Cursor, name: str, role: str) -> None:
 
 
 def drop_database_if_exists(cur: psycopg.Cursor, name: str) -> None:
+    """Drop a database, terminating the sessions still connected to it.
+
+    A plain DROP DATABASE fails while anyone is connected, which is the
+    normal state of a database Odoo is serving. PostgreSQL 13+ terminates
+    them itself (WITH (FORCE)); older servers get pg_terminate_backend first.
+    """
+    if cur.connection.info.server_version >= 130000:
+        cur.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+        return
+    cur.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+        (name,),
+    )
     cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name)))
+
+
+def partial_dump_path(output: Path) -> Path:
+    return output.with_name(output.name + ".part")
 
 
 def run_pg_dump(dbname: str, output: Path, verbose: bool = False) -> None:
@@ -4276,14 +4305,42 @@ def run_pg_dump(dbname: str, output: Path, verbose: bool = False) -> None:
     Custom format is a single self-contained file that `pg_restore -j` can
     read in parallel, so callers get parallel restore without needing the
     directory format.
+
+    pg_dump writes to `<output>.part`, renamed to `output` only once it
+    succeeded: a dump in progress never looks like a finished one to someone
+    listing the directory (a transfer picking the newest dump, a restore).
+    The `.part` file is removed on failure.
     """
-    cmd = ["pg_dump", "-Fc", "-f", str(output)]
+    partial = partial_dump_path(output)
+    cmd = ["pg_dump", "-Fc", "-f", str(partial)]
     if verbose:
         cmd.append("-v")
     cmd.append(dbname)
     logger.debug("running: %s", " ".join(cmd))
-    # Fixed argv[0] (pg_dump); DB name / output path are the wrapper's whole point.
-    subprocess.run(cmd, check=True)  # noqa: S603
+    try:
+        # Fixed argv[0] (pg_dump); DB name / output path are the wrapper's whole point.
+        subprocess.run(cmd, check=True)  # noqa: S603
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    partial.replace(output)
+
+
+def restore_list_without_extension_comments(backup: Path) -> str:
+    """The `pg_restore -l` table of contents of `backup`, minus `COMMENT - EXTENSION` entries.
+
+    Extensions of a new database come from template1, owned by the
+    superuser that created them; a non-superuser restore cannot comment on
+    them and pg_restore then exits non-zero for a harmless statement.
+    """
+    # Fixed argv[0] (pg_restore); the backup path is the wrapper's whole point.
+    toc = subprocess.run(  # noqa: S603
+        ["pg_restore", "-l", str(backup)],  # noqa: S607
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return "".join(line for line in toc.splitlines(keepends=True) if " COMMENT - EXTENSION " not in line)
 
 
 def run_pg_restore(
@@ -4292,21 +4349,29 @@ def run_pg_restore(
     jobs: int = 1,
     verbose: bool = False,
     role: str | None = None,
+    skip_extension_comments: bool = False,
 ) -> int:
     """Restore `backup` into `dbname`. Returns pg_restore's exit code.
 
     Not raised on non-zero so the caller can decide whether to drop the
-    freshly created database.
+    freshly created database. `skip_extension_comments` restores from a
+    table of contents without the `COMMENT - EXTENSION` entries (see
+    `restore_list_without_extension_comments`).
     """
     cmd = ["pg_restore", "--no-owner", "-x", "-j", str(jobs), "-d", dbname]
     if role:
         cmd.extend(["--role", role])
     if verbose:
         cmd.append("-v")
-    cmd.append(str(backup))
-    logger.debug("running: %s", " ".join(cmd))
-    # Fixed argv[0] (pg_restore); DB name / backup path are the wrapper's whole point.
-    return subprocess.run(cmd, check=False).returncode  # noqa: S603
+    with tempfile.NamedTemporaryFile("w", prefix="odoo-db-restore-", suffix=".list") as toc:
+        if skip_extension_comments:
+            toc.write(restore_list_without_extension_comments(backup))
+            toc.flush()
+            cmd.extend(["-L", toc.name])
+        cmd.append(str(backup))
+        logger.debug("running: %s", " ".join(cmd))
+        # Fixed argv[0] (pg_restore); DB name / backup path are the wrapper's whole point.
+        return subprocess.run(cmd, check=False).returncode  # noqa: S603
 
 
 def reset_all_user_passwords(cur: psycopg.Cursor, password: str) -> None:
