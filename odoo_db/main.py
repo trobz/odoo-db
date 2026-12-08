@@ -1907,6 +1907,28 @@ def dump(
         typer.Option("--force/--no-force", help="Overwrite the output file if it already exists."),
     ] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Pass -v to pg_dump.")] = False,
+    pg_bin_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--pg-bin-dir",
+            envvar="ODOO_DB_PG_BIN_DIR",
+            help=(
+                "Directory of the pg_dump to run. Default: /usr/lib/postgresql/<server major>/bin "
+                "when installed, else pg_dump from PATH."
+            ),
+        ),
+    ] = None,
+    subscriptions: Annotated[
+        bool | None,
+        typer.Option(
+            "--subscriptions/--no-subscriptions",
+            help=(
+                "Keep or leave out logical replication subscriptions. Default: left out with pg_dump 10+ "
+                "(needed for a non-superuser role behind PgBouncer)."
+            ),
+            show_default=False,
+        ),
+    ] = None,
 ):
     """Dump an Odoo database using pg_dump custom format (-Fc)."""
     output = file if file is not None else Path(f"{db_name}.pgdump")
@@ -1917,7 +1939,7 @@ def dump(
     if str(parent) not in ("", "."):
         parent.mkdir(parents=True, exist_ok=True)
     with _handle_errors(db_name):
-        db.run_pg_dump(db_name, output, verbose=verbose)
+        db.run_pg_dump(db_name, output, verbose=verbose, pg_bin_dir=pg_bin_dir, subscriptions=subscriptions)
     typer.echo(f"Dumped {db_name} -> {output}")
 
 

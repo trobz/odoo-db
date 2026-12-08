@@ -522,6 +522,8 @@ $ odoo-db dump [OPTIONS] DB
 * `-f, --file PATH`: Output path (default: ./&lt;db&gt;.pgdump).
 * `--force / --no-force`: Overwrite the output file if it already exists.  \[default: no-force\]
 * `-v, --verbose`: Pass -v to pg_dump.
+* `--pg-bin-dir PATH`: Directory of the pg_dump to run. Default: /usr/lib/postgresql/&lt;server major&gt;/bin when installed, else pg_dump from PATH.  \[env var: ODOO_DB_PG_BIN_DIR\]
+* `--subscriptions / --no-subscriptions`: Keep or leave out logical replication subscriptions. Default: left out with pg_dump 10+ (needed for a non-superuser role behind PgBouncer).
 * `--help`: Show this message and exit.
 
 ## `odoo-db restore`

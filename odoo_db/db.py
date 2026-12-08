@@ -4329,7 +4329,106 @@ def partial_dump_path(output: Path) -> Path:
     return output.with_name(output.name + ".part")
 
 
-def run_pg_dump(dbname: str, output: Path, verbose: bool = False) -> None:
+PG_LIB_ROOT = Path("/usr/lib/postgresql")
+
+
+def pg_major(version_num: int) -> str:
+    """The major version as Debian names its client directories.
+
+    >>> pg_major(140025), pg_major(90624), pg_major(190000)
+    ('14', '9.6', '19')
+    """
+    if version_num >= 100000:
+        return str(version_num // 10000)
+    return f"{version_num // 10000}.{version_num // 100 % 100}"
+
+
+def server_version_num(dbname: str) -> int | None:
+    """`server_version_num` of the server `dbname` is on, or None if it can't be reached.
+
+    Read from the connection's startup parameters, which PgBouncer passes
+    on, so it is the real server behind a pooler. A failed connection is
+    left for pg_dump itself to report.
+    """
+    try:
+        with connect(dbname) as conn:
+            return conn.info.server_version
+    except psycopg.Error as e:
+        logger.debug("cannot read the server version of %s: %s", dbname, e)
+        return None
+
+
+def pg_client(name: str, server_version: int | None, pg_bin_dir: Path | None = None, root: Path = PG_LIB_ROOT) -> str:
+    """Path of the PostgreSQL client `name` (`pg_dump`, ...) to run.
+
+    `pg_bin_dir` wins when given. Otherwise the client of the server's major
+    version under `root` (Debian/Ubuntu `postgresql-client-<major>`), when
+    installed: Debian's `/usr/bin/pg_dump` wrapper picks the local cluster's
+    version, and the newest client installed when there is no local cluster
+    (an app node behind PgBouncer), whose dumps then only restore with a
+    pg_restore as new. Falls back to `name` on PATH.
+    """
+    if pg_bin_dir is not None:
+        return str(pg_bin_dir / name)
+    if server_version:
+        candidate = root / pg_major(server_version) / "bin" / name
+        if candidate.is_file():
+            return str(candidate)
+    return name
+
+
+def parse_client_major(version_output: str) -> int | None:
+    """Major version from `pg_dump --version` (9 for 9.6).
+
+    >>> parse_client_major("pg_dump (PostgreSQL) 14.25 (Ubuntu 14.25-1.pgdg22.04+1)")
+    14
+    >>> parse_client_major("pg_dump (PostgreSQL) 9.6.24")
+    9
+    >>> parse_client_major("garbage") is None
+    True
+    """
+    match = re.search(r"\)\s*(\d+)", version_output)
+    return int(match.group(1)) if match else None
+
+
+def client_major(client: str) -> int | None:
+    try:
+        # Fixed argument (--version); `client` is a PostgreSQL client path chosen above.
+        out = subprocess.run([client, "--version"], capture_output=True, text=True, check=True).stdout  # noqa: S603
+    except (OSError, subprocess.CalledProcessError) as e:
+        logger.debug("cannot read the version of %s: %s", client, e)
+        return None
+    return parse_client_major(out)
+
+
+def pg_dump_command(
+    pg_dump: str,
+    dbname: str,
+    output: Path,
+    *,
+    exclude_subscriptions: bool,
+    verbose: bool = False,
+) -> list[str]:
+    """
+    >>> pg_dump_command("pg_dump", "db", Path("db.pgdump"), exclude_subscriptions=True)
+    ['pg_dump', '-Fc', '-f', 'db.pgdump', '--no-subscriptions', 'db']
+    """
+    cmd = [pg_dump, "-Fc", "-f", str(output)]
+    if exclude_subscriptions:
+        cmd.append("--no-subscriptions")
+    if verbose:
+        cmd.append("-v")
+    cmd.append(dbname)
+    return cmd
+
+
+def run_pg_dump(
+    dbname: str,
+    output: Path,
+    verbose: bool = False,
+    pg_bin_dir: Path | None = None,
+    subscriptions: bool | None = None,
+) -> None:
     """Dump `dbname` to `output` using pg_dump custom format (`-Fc`).
 
     Custom format is a single self-contained file that `pg_restore -j` can
@@ -4340,15 +4439,29 @@ def run_pg_dump(dbname: str, output: Path, verbose: bool = False) -> None:
     succeeded: a dump in progress never looks like a finished one to someone
     listing the directory (a transfer picking the newest dump, a restore).
     The `.part` file is removed on failure.
+
+    The pg_dump binary is chosen by `pg_client` (`pg_bin_dir`, else the
+    server's major version). `subscriptions`: None (default) leaves
+    subscriptions out when that pg_dump is 10 or newer, which is what a
+    non-superuser role needs behind PgBouncer: PgBouncer does not pass
+    `is_superuser` on, so pg_dump reads `pg_subscription`, superuser-only
+    on PostgreSQL 14, and fails. Odoo databases have no subscriptions.
+    pg_dump 9.6 has neither subscriptions nor the option. True keeps them,
+    False always passes `--no-subscriptions`.
     """
     partial = partial_dump_path(output)
-    cmd = ["pg_dump", "-Fc", "-f", str(partial)]
-    if verbose:
-        cmd.append("-v")
-    cmd.append(dbname)
+    server_version = None if pg_bin_dir is not None else server_version_num(dbname)
+    pg_dump = pg_client("pg_dump", server_version, pg_bin_dir)
+    if subscriptions is None:
+        major = client_major(pg_dump)
+        exclude_subscriptions = major is not None and major >= 10
+    else:
+        exclude_subscriptions = not subscriptions
+    logger.info("dumping %s with %s%s", dbname, pg_dump, " --no-subscriptions" if exclude_subscriptions else "")
+    cmd = pg_dump_command(pg_dump, dbname, partial, exclude_subscriptions=exclude_subscriptions, verbose=verbose)
     logger.debug("running: %s", " ".join(cmd))
     try:
-        # Fixed argv[0] (pg_dump); DB name / output path are the wrapper's whole point.
+        # argv[0] is a pg_dump path from pg_client; DB name / output path are the wrapper's whole point.
         subprocess.run(cmd, check=True)  # noqa: S603
     except BaseException:
         partial.unlink(missing_ok=True)

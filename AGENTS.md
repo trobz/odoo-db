@@ -564,6 +564,15 @@ dump won't tell you):
   connection model of the rest of the CLI — pg_dump/pg_restore use libpq too,
   so `PGHOST`/`PGUSER` env vars work the same way. `dump` always uses custom
   format (`-Fc`) so restore can parallelise with `-j` from a single file.
+  `dump` picks its binary with `db.pg_client`: `--pg-bin-dir`
+  (`ODOO_DB_PG_BIN_DIR`), else `/usr/lib/postgresql/<server major>/bin/pg_dump`
+  when installed (the server version comes from the connection's startup
+  parameters, so it is the real server behind PgBouncer), else `pg_dump` on
+  PATH. Debian's `/usr/bin/pg_dump` wrapper would otherwise pick the newest
+  client on an app node with no local cluster. It passes `--no-subscriptions`
+  by default when that pg_dump is 10+ (`--subscriptions` to keep them):
+  PgBouncer doesn't forward `is_superuser`, so pg_dump reads the
+  superuser-only `pg_subscription` (PG 14) and fails for an instance role.
   `restore` creates the target DB itself via `admin_connect()` (an autocommit
   connection to `postgres` — CREATE/DROP DATABASE can't run in a transaction);
   if pg_restore exits non-zero it prompts to drop the newly created DB so a
