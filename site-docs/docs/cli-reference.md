@@ -53,6 +53,7 @@ $ odoo-db [OPTIONS] COMMAND [ARGS]...
 * `prepare-audit`: Combine summary + modules + stats +...
 * `dump`: Dump an Odoo database using pg_dump custom...
 * `restore`: Restore a pg_dump backup into a new...
+* `handover`: Hand a restored database over to its role:...
 * `check-passwords`: Detect active users whose password is...
 
 ## `odoo-db list`
@@ -521,6 +522,8 @@ $ odoo-db dump [OPTIONS] DB
 * `-f, --file PATH`: Output path (default: ./&lt;db&gt;.pgdump).
 * `--force / --no-force`: Overwrite the output file if it already exists.  \[default: no-force\]
 * `-v, --verbose`: Pass -v to pg_dump.
+* `--pg-bin-dir PATH`: Directory of the pg_dump to run. Default: /usr/lib/postgresql/&lt;server major&gt;/bin when installed, else pg_dump from PATH.  \[env var: ODOO_DB_PG_BIN_DIR\]
+* `--subscriptions / --no-subscriptions`: Keep or leave out logical replication subscriptions. Default: left out with pg_dump 10+ (needed for a non-superuser role behind PgBouncer).
 * `--help`: Show this message and exit.
 
 ## `odoo-db restore`
@@ -546,6 +549,31 @@ $ odoo-db restore [OPTIONS] BACKUP
 * `-v, --verbose`: Pass -v to pg_restore.
 * `--reset-passwords`: After restore, reset every res_users password. Skipped with a warning on non-Odoo DBs.
 * `-P, --password TEXT`: Password used with --reset-passwords (default: random 16 chars).
+* `--no-handover`: Stop before the handover (needs --role): the database stays owned by the operator, its objects by --role, CONNECT granted to --role only, so Odoo does not list it yet. Finish with `odoo-db handover`.
+* `--no-input`: Never prompt: on a pg_restore failure, keep the new database instead of asking whether to drop it.
+* `--help`: Show this message and exit.
+
+## `odoo-db handover`
+
+Hand a restored database over to its role: owner ROLE, CONNECT to PUBLIC, in one transaction.
+
+The last step of `restore --role ROLE --no-handover`, run once the copy
+is neutralized (or upgraded): until then Odoo, which lists only the
+databases its role owns, does not see it.
+
+**Usage**:
+
+```console
+$ odoo-db handover [OPTIONS] DB
+```
+
+**Arguments**:
+
+* `DB`: \[required\]
+
+**Options**:
+
+* `--role TEXT`: PostgreSQL role the database is handed over to.  \[required\]
 * `--help`: Show this message and exit.
 
 ## `odoo-db check-passwords`

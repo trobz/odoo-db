@@ -564,6 +564,15 @@ dump won't tell you):
   connection model of the rest of the CLI — pg_dump/pg_restore use libpq too,
   so `PGHOST`/`PGUSER` env vars work the same way. `dump` always uses custom
   format (`-Fc`) so restore can parallelise with `-j` from a single file.
+  `dump` picks its binary with `db.pg_client`: `--pg-bin-dir`
+  (`ODOO_DB_PG_BIN_DIR`), else `/usr/lib/postgresql/<server major>/bin/pg_dump`
+  when installed (the server version comes from the connection's startup
+  parameters, so it is the real server behind PgBouncer), else `pg_dump` on
+  PATH. Debian's `/usr/bin/pg_dump` wrapper would otherwise pick the newest
+  client on an app node with no local cluster. It passes `--no-subscriptions`
+  by default when that pg_dump is 10+ (`--subscriptions` to keep them):
+  PgBouncer doesn't forward `is_superuser`, so pg_dump reads the
+  superuser-only `pg_subscription` (PG 14) and fails for an instance role.
   `restore` creates the target DB itself via `admin_connect()` (an autocommit
   connection to `postgres` — CREATE/DROP DATABASE can't run in a transaction);
   if pg_restore exits non-zero it prompts to drop the newly created DB so a
@@ -598,6 +607,17 @@ dump won't tell you):
   Retrying with `--force` replaces the incomplete copy. This isolation targets
   separate non-superuser Odoo roles: superusers and the operator can still
   connect.
+  `--no-handover` (requires `--role`) replaces the final handover by
+  `grant_connect` (CONNECT to the role only, PUBLIC still revoked; the superuser
+  path also gets `grant_restore_create`, as the non-superuser path already has,
+  since schema public belongs to the database owner on 15+) and skips the
+  "retained without handover" warning on success; `handover DB --role R` is that
+  last step on its own (`handover_database`). `--no-input` skips the drop prompt
+  after a failed pg_restore (`_offer_drop`), keeping the database. When the
+  operator is not a superuser, `run_pg_restore(skip_extension_comments=True)`
+  restores from a `pg_restore -l` list without ` COMMENT - EXTENSION ` entries.
+  `drop_database_if_exists` uses `WITH (FORCE)` on 13+, `pg_terminate_backend`
+  before. `run_pg_dump` writes `<output>.part` and renames on success.
   `_handle_errors` passes `typer.Exit` through, preserving restore exit codes
   and avoiding the stray `Error: 1` after an already-reported validation failure.
 - `bloat` uses a two-tier engine. **Estimate (always):** statistical guess

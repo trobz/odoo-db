@@ -58,8 +58,9 @@ odoo-db [OPTIONS] COMMAND [DB]
 | `not-odoo <db>` | Show non-Odoo database objects: custom views, triggers, functions, and stored procedures. Triggers/functions are tagged `recognized` (known infra: `unaccent`, `queue_job_notify`, …) or `custom` |
 | `attachments <db>` | Read-only `ir.attachment` storage audit: repartition (storage location, by-model, mimetype family, size distribution, growth by year, largest files) plus cleanup/archive candidates (uninstalled-model orphans, regenerable asset bundles, duplicate checksums, aged transient, DB-stored bulk). `--validate-orphans` adds dead-`res_id` detection for the heaviest models. Sizes are `file_size` sums (reliable on any backend; payloads never read). Filenames are redacted by default — pass `--include-individual-filenames` (or the global `--include-sensitive-information`) to show them |
 | `prepare-audit <db>` | Bundle summary + modules + `model_owners` + `orphan_tables` + `users_by_year` + stats + not-odoo + `studio_customizations` into `<db>.json` (in the current directory) for `/odoo-dev:audit-db` (`--years N`, `--top N`; `--top 0` means all tables). `orphan_tables` flags tables not owned by any installed module (reason: `uninstalled_module` or `no_ownership_data`). Every table in `stats.tables` and `orphan_tables` carries `functional_group` (first underscore component) for display-time grouping by functional area. `users_by_year` is an aggregate `{year: count}` of active users by `create_date` year — zero PII so the file can ship without an NDA. `users_last_login` is the activity counterpart: `{"by_year": {year: count}, "by_month": {"YYYY-MM": count}, "never": count}` of active users bucketed by their last login (newest `res.users.log` entry), with a `never` bucket for accounts that never logged in — aggregate counts only, same NDA-free contract (`by_year` is derived from the monthly buckets, so the two agree). `studio_customizations` includes custom model list, extended model list, and studio-flagged record counts by type. `customized_records` lists module records last edited by a user other than the system user (`--admin-user LOGIN` excludes more); the editor is identified by `modified_by_id` (user id), and the login (PII) is added as `modified_by` only with the global `--include-sensitive-information` — same for the excluded logins (`customized_records_excluded_ids` always; `customized_records_excluded`, resolved logins only, with the flag). `--admin-user` logins are resolved to user ids (every user holding that login: with `website`, an internal and a portal user can share one) and the scan filters on `write_uid`; a login that matches no user prints a warning on stderr instead of silently excluding nothing. Each entry in `modules` carries `author` and `website` (from the manifest, to tell core, OCA and custom modules apart), `depends` (the module's declared direct dependencies that are installed, sorted, from `ir_module_module_dependency`), `uninstalled_depends` (declared dependencies that aren't installed: manifest changed without `-u`, or addon missing from the addons path) and `dependent_count` (how many installed modules declare it in their own `depends`): together they are the full installed dependency graph, enough to topologically order a migration and to see which standard modules each custom one builds on. The deep attachment audit is intentionally a separate command (`attachments`), not bundled here |
-| `dump <db>` | Dump a database with `pg_dump` custom format (`-Fc`). Writes to `./<db>.pgdump` by default (`--file PATH` to override); `--force` overwrites; `--verbose` streams pg_dump progress |
-| `restore <backup>` | Restore a `pg_dump` file with `pg_restore` (`--no-owner -x`). Target DB defaults to the backup filename stem (`--db NAME` to override); `--role ROLE` assigns the restored database and application objects to ROLE, validates SET ROLE permission before dropping anything, and delays handover until restore/password reset succeed (see below); `--force` drops an existing DB first; `--jobs N` parallelises restore; `--verbose` streams pg_restore progress. `--reset-passwords` sets every `res_users.password` to `--password PWD` (or a random 16-char one) after restore, stored as a pbkdf2-sha512 hash like core does (so `check-passwords` doesn't report it as `plaintext`) — only on Odoo DBs, otherwise warns and skips |
+| `dump <db>` | Dump a database with `pg_dump` custom format (`-Fc`). Writes to `./<db>.pgdump` by default (`--file PATH` to override); `--force` overwrites; `--verbose` streams pg_dump progress. pg_dump writes `<file>.part`, renamed once it succeeded (removed on failure), so a dump in progress never looks finished to whoever lists the directory. The pg_dump run is `--pg-bin-dir DIR` (env `ODOO_DB_PG_BIN_DIR`), else `/usr/lib/postgresql/<server major>/bin/pg_dump` when installed, else `pg_dump` from PATH (Debian's wrapper would pick the newest client on a host with no local cluster). Subscriptions are left out with pg_dump 10+ unless `--subscriptions`: behind PgBouncer, pg_dump otherwise fails on `pg_subscription` for a non-superuser role |
+| `restore <backup>` | Restore a `pg_dump` file with `pg_restore` (`--no-owner -x`). Target DB defaults to the backup filename stem (`--db NAME` to override); `--role ROLE` assigns the restored database and application objects to ROLE, validates SET ROLE permission before dropping anything, and delays handover until restore/password reset succeed (see below); `--force` drops an existing DB first, terminating its open sessions; `--jobs N` parallelises restore; `--verbose` streams pg_restore progress. `--reset-passwords` sets every `res_users.password` to `--password PWD` (or a random 16-char one) after restore, stored as a pbkdf2-sha512 hash like core does (so `check-passwords` doesn't report it as `plaintext`) — only on Odoo DBs, otherwise warns and skips. `--no-handover` (with `--role`) stops before the handover: the database stays operator-owned, its objects owned by ROLE, CONNECT granted to ROLE only, so the instance's Odoo does not list it until `handover`. `--no-input` never prompts: on a pg_restore failure the new database is kept (for unattended runs) |
+| `handover <db> --role ROLE` | Hand a restored database over to ROLE: database owner ROLE and CONNECT to PUBLIC, in one transaction. The last step of `restore --role ROLE --no-handover`, run once the copy is neutralized or upgraded |
 
 ## Examples
 
@@ -148,6 +149,9 @@ odoo-db dump my_db
 # Dump to a custom path, overwriting any existing file
 odoo-db dump my_db --file /tmp/my_db.pgdump --force
 
+# Dump with a given client (default: the server's major version, when installed)
+odoo-db dump my_db --pg-bin-dir /usr/lib/postgresql/14/bin
+
 # Restore into a database derived from the backup filename
 odoo-db restore /tmp/my_db.pgdump
 
@@ -159,6 +163,11 @@ odoo-db restore /tmp/my_db.pgdump --db my_db_copy --force --reset-passwords
 
 # Restore owned by a specific non-superuser Odoo instance role
 odoo-db restore /tmp/my_db.pgdump --db my_db_copy --role odoo-myinstance --force
+
+# Unattended: restore without handover, neutralize, then hand over
+odoo-db restore /tmp/my_db.pgdump --db my_db_copy --role odoo-myinstance --force --no-handover --no-input
+psql -1 -v ON_ERROR_STOP=1 -d my_db_copy -f neutralize.sql
+odoo-db handover my_db_copy --role odoo-myinstance
 ```
 
 With `restore --role`, an empty role is rejected. The database stays owned by
@@ -166,6 +175,18 @@ its operator with PUBLIC connections revoked until restoration and any password
 reset complete; ownership and PUBLIC CONNECT are then changed in one transaction.
 Separate non-superuser Odoo roles cannot connect during restoration; superusers
 and the operator retain access.
+
+`--no-handover` stops there on success, with CONNECT granted to the requested
+role only: the restored objects already belong to that role, so neutralization
+SQL or `click-odoo-update` can run as it, while the instance's Odoo, which lists
+only the databases its role owns, cannot see the copy yet. The role also gets
+CREATE on the database and on schema `public`, which it would otherwise only get
+as owner (PostgreSQL 15+), so an upgrade can add tables and trusted extensions.
+`odoo-db handover` makes it available afterwards. `--force` terminates the sessions still connected
+to the database it drops (`DROP DATABASE … WITH (FORCE)` on PostgreSQL 13+).
+A non-superuser operator restores without the dump's `COMMENT ON EXTENSION`
+statements: the extensions of a new database come from `template1`, owned by
+the superuser, and commenting on them would fail the whole restore.
 
 Non-superuser operators need permission to SET ROLE and create databases;
 password resets use the restore role explicitly, including with NOINHERIT

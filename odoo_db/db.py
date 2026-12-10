@@ -9,6 +9,7 @@ import re
 import secrets
 import string
 import subprocess
+import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -3018,6 +3019,24 @@ def _is_test_mail_catcher(name: str | None, host: str | None) -> bool:
     return any(known in lowered_host for known in _TEST_MAIL_CATCHER_HOSTS)
 
 
+# `_is_test_mail_catcher` as a SQL predicate on `ir_mail_server`, for the
+# neutralization check: same tokens (split on any non-alphanumeric run, on
+# name and host together), same hosts. Built from the constants above so the
+# two cannot drift apart: an exact-host list here once flagged every
+# `mailhog-<env>-<db>` catcher as a live relay, so a copy neutralized the
+# usual way (mail servers repointed at a per-database catcher) could never
+# read as neutralized. The constants are literals from this file, never
+# caller input, which is what makes inlining them safe.
+_TEST_MAIL_CATCHER_SQL = (
+    "(regexp_split_to_array(lower(coalesce(name, '') || ' ' || coalesce(smtp_host, '')), '[^a-z0-9]+')"
+    " && ARRAY["
+    + ", ".join(f"'{marker}'" for marker in sorted(_TEST_MAIL_CATCHER_MARKERS))
+    + "]::text[]"
+    + "".join(f" OR position('{host}' in lower(coalesce(smtp_host, ''))) > 0" for host in _TEST_MAIL_CATCHER_HOSTS)
+    + ")"
+)
+
+
 # The positive counterpart to _TEST_MAIL_CATCHER_MARKERS/_HOSTS: (label,
 # exact hosts, suffixes, allowed ports) for well-known managed relays, so a
 # match is a real production signal rather than just "not flagged as a test
@@ -3918,17 +3937,29 @@ _NEUTRALIZE_SURFACES: tuple[tuple[str, str, str], ...] = (
     # in their place. The stub itself is active by design, and a test
     # catcher accepts mail without ever relaying it, so neither is a way
     # out -- flagging them would only teach the reader to skim the section.
+    # Catchers are recognized as `_is_test_mail_catcher` does, not by exact
+    # host: a per-database `mailhog-<env>-<db>` is still a catcher.
     (
         "ir_mail_server",
-        "active AND coalesce(smtp_host, '') NOT IN ('invalid', 'mailhog', 'mailpit', 'maildev')",
+        "active AND coalesce(smtp_host, '') <> 'invalid' AND NOT " + _TEST_MAIL_CATCHER_SQL,
         "can relay mail to the outside",
     ),
     ("payment_provider", "state NOT IN ('test', 'disabled')", "can charge a real card"),
     # the same table before Odoo 16 renamed it -- both are listed because a
     # missing table and a misspelled one look alike to the existence check,
     # so dropping the old name would retire the highest-value row in
-    # silence on every 14/15 database
-    ("payment_acquirer", "state NOT IN ('test', 'disabled')", "can charge a real card"),
+    # silence on every 14/15 database.
+    # Read through to_jsonb because the column itself changed: `state`
+    # (test/enabled/disabled) arrived in 13, Odoo 12 and earlier only have
+    # `environment` (test/prod). Naming `state` outright made the count fail
+    # on 12, and an uncounted surface keeps a clean copy at `partial`.
+    (
+        "payment_acquirer",
+        "coalesce(to_jsonb(payment_acquirer) ->> 'state', "
+        "CASE to_jsonb(payment_acquirer) ->> 'environment' WHEN 'test' THEN 'test' ELSE 'enabled' END) "
+        "NOT IN ('test', 'disabled')",
+        "can charge a real card",
+    ),
     ("iap_account", "account_token NOT LIKE '%+disabled'", "bills the customer's IAP credits"),
     ("fetchmail_server", "active", "still fetches and processes real incoming mail"),
     ("whatsapp_account", "token <> 'dummy_token'", "sends real WhatsApp messages"),
@@ -4260,6 +4291,17 @@ def grant_restore_create(cur: psycopg.Cursor, name: str, role: str) -> None:
     cur.execute(sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(sql.Identifier(role)))
 
 
+def grant_connect(cur: psycopg.Cursor, name: str, role: str) -> None:
+    """CONNECT for one role only: PUBLIC stays revoked, so Odoo does not list the database yet."""
+    cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(name), sql.Identifier(role)))
+
+
+def database_owner(cur: psycopg.Cursor, name: str) -> str | None:
+    cur.execute("SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (name,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
 def handover_database(cur: psycopg.Cursor, name: str, role: str) -> None:
     with cur.connection.transaction():
         cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(name), sql.Identifier(role)))
@@ -4267,23 +4309,181 @@ def handover_database(cur: psycopg.Cursor, name: str, role: str) -> None:
 
 
 def drop_database_if_exists(cur: psycopg.Cursor, name: str) -> None:
+    """Drop a database, terminating the sessions still connected to it.
+
+    A plain DROP DATABASE fails while anyone is connected, which is the
+    normal state of a database Odoo is serving. PostgreSQL 13+ terminates
+    them itself (WITH (FORCE)); older servers get pg_terminate_backend first.
+    """
+    if cur.connection.info.server_version >= 130000:
+        cur.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+        return
+    cur.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+        (name,),
+    )
     cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name)))
 
 
-def run_pg_dump(dbname: str, output: Path, verbose: bool = False) -> None:
+def partial_dump_path(output: Path) -> Path:
+    return output.with_name(output.name + ".part")
+
+
+PG_LIB_ROOT = Path("/usr/lib/postgresql")
+
+
+def pg_major(version_num: int) -> str:
+    """The major version as Debian names its client directories.
+
+    >>> pg_major(140025), pg_major(90624), pg_major(190000)
+    ('14', '9.6', '19')
+    """
+    if version_num >= 100000:
+        return str(version_num // 10000)
+    return f"{version_num // 10000}.{version_num // 100 % 100}"
+
+
+def server_version_num(dbname: str) -> int | None:
+    """`server_version_num` of the server `dbname` is on, or None if it can't be reached.
+
+    Read from the connection's startup parameters, which PgBouncer passes
+    on, so it is the real server behind a pooler. A failed connection is
+    left for pg_dump itself to report.
+    """
+    try:
+        with connect(dbname) as conn:
+            return conn.info.server_version
+    except psycopg.Error as e:
+        logger.debug("cannot read the server version of %s: %s", dbname, e)
+        return None
+
+
+def pg_client(name: str, server_version: int | None, pg_bin_dir: Path | None = None, root: Path = PG_LIB_ROOT) -> str:
+    """Path of the PostgreSQL client `name` (`pg_dump`, ...) to run.
+
+    `pg_bin_dir` wins when given. Otherwise the client of the server's major
+    version under `root` (Debian/Ubuntu `postgresql-client-<major>`), when
+    installed: Debian's `/usr/bin/pg_dump` wrapper picks the local cluster's
+    version, and the newest client installed when there is no local cluster
+    (an app node behind PgBouncer), whose dumps then only restore with a
+    pg_restore as new. Falls back to `name` on PATH.
+    """
+    if pg_bin_dir is not None:
+        return str(pg_bin_dir / name)
+    if server_version:
+        candidate = root / pg_major(server_version) / "bin" / name
+        if candidate.is_file():
+            return str(candidate)
+    return name
+
+
+def parse_client_major(version_output: str) -> int | None:
+    """Major version from `pg_dump --version` (9 for 9.6).
+
+    >>> parse_client_major("pg_dump (PostgreSQL) 14.25 (Ubuntu 14.25-1.pgdg22.04+1)")
+    14
+    >>> parse_client_major("pg_dump (PostgreSQL) 9.6.24")
+    9
+    >>> parse_client_major("garbage") is None
+    True
+    """
+    match = re.search(r"\)\s*(\d+)", version_output)
+    return int(match.group(1)) if match else None
+
+
+def client_major(client: str) -> int | None:
+    try:
+        # Fixed argument (--version); `client` is a PostgreSQL client path chosen above.
+        out = subprocess.run([client, "--version"], capture_output=True, text=True, check=True).stdout  # noqa: S603
+    except (OSError, subprocess.CalledProcessError) as e:
+        logger.debug("cannot read the version of %s: %s", client, e)
+        return None
+    return parse_client_major(out)
+
+
+def pg_dump_command(
+    pg_dump: str,
+    dbname: str,
+    output: Path,
+    *,
+    exclude_subscriptions: bool,
+    verbose: bool = False,
+) -> list[str]:
+    """
+    >>> pg_dump_command("pg_dump", "db", Path("db.pgdump"), exclude_subscriptions=True)
+    ['pg_dump', '-Fc', '-f', 'db.pgdump', '--no-subscriptions', 'db']
+    """
+    cmd = [pg_dump, "-Fc", "-f", str(output)]
+    if exclude_subscriptions:
+        cmd.append("--no-subscriptions")
+    if verbose:
+        cmd.append("-v")
+    cmd.append(dbname)
+    return cmd
+
+
+def run_pg_dump(
+    dbname: str,
+    output: Path,
+    verbose: bool = False,
+    pg_bin_dir: Path | None = None,
+    subscriptions: bool | None = None,
+) -> None:
     """Dump `dbname` to `output` using pg_dump custom format (`-Fc`).
 
     Custom format is a single self-contained file that `pg_restore -j` can
     read in parallel, so callers get parallel restore without needing the
     directory format.
+
+    pg_dump writes to `<output>.part`, renamed to `output` only once it
+    succeeded: a dump in progress never looks like a finished one to someone
+    listing the directory (a transfer picking the newest dump, a restore).
+    The `.part` file is removed on failure.
+
+    The pg_dump binary is chosen by `pg_client` (`pg_bin_dir`, else the
+    server's major version). `subscriptions`: None (default) leaves
+    subscriptions out when that pg_dump is 10 or newer, which is what a
+    non-superuser role needs behind PgBouncer: PgBouncer does not pass
+    `is_superuser` on, so pg_dump reads `pg_subscription`, superuser-only
+    on PostgreSQL 14, and fails. Odoo databases have no subscriptions.
+    pg_dump 9.6 has neither subscriptions nor the option. True keeps them,
+    False always passes `--no-subscriptions`.
     """
-    cmd = ["pg_dump", "-Fc", "-f", str(output)]
-    if verbose:
-        cmd.append("-v")
-    cmd.append(dbname)
+    partial = partial_dump_path(output)
+    server_version = None if pg_bin_dir is not None else server_version_num(dbname)
+    pg_dump = pg_client("pg_dump", server_version, pg_bin_dir)
+    if subscriptions is None:
+        major = client_major(pg_dump)
+        exclude_subscriptions = major is not None and major >= 10
+    else:
+        exclude_subscriptions = not subscriptions
+    logger.info("dumping %s with %s%s", dbname, pg_dump, " --no-subscriptions" if exclude_subscriptions else "")
+    cmd = pg_dump_command(pg_dump, dbname, partial, exclude_subscriptions=exclude_subscriptions, verbose=verbose)
     logger.debug("running: %s", " ".join(cmd))
-    # Fixed argv[0] (pg_dump); DB name / output path are the wrapper's whole point.
-    subprocess.run(cmd, check=True)  # noqa: S603
+    try:
+        # argv[0] is a pg_dump path from pg_client; DB name / output path are the wrapper's whole point.
+        subprocess.run(cmd, check=True)  # noqa: S603
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    partial.replace(output)
+
+
+def restore_list_without_extension_comments(backup: Path, pg_restore: str = "pg_restore") -> str:
+    """The `pg_restore -l` table of contents of `backup`, minus `COMMENT - EXTENSION` entries.
+
+    Extensions of a new database come from template1, owned by the
+    superuser that created them; a non-superuser restore cannot comment on
+    them and pg_restore then exits non-zero for a harmless statement.
+    """
+    # argv[0] is a pg_restore path from pg_client; the backup path is the wrapper's whole point.
+    toc = subprocess.run(  # noqa: S603
+        [pg_restore, "-l", str(backup)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return "".join(line for line in toc.splitlines(keepends=True) if " COMMENT - EXTENSION " not in line)
 
 
 def run_pg_restore(
@@ -4292,21 +4492,36 @@ def run_pg_restore(
     jobs: int = 1,
     verbose: bool = False,
     role: str | None = None,
+    skip_extension_comments: bool = False,
+    pg_bin_dir: Path | None = None,
 ) -> int:
     """Restore `backup` into `dbname`. Returns pg_restore's exit code.
 
     Not raised on non-zero so the caller can decide whether to drop the
-    freshly created database.
+    freshly created database. `skip_extension_comments` restores from a
+    table of contents without the `COMMENT - EXTENSION` entries (see
+    `restore_list_without_extension_comments`).
+
+    The pg_restore binary is chosen by `pg_client` (`pg_bin_dir`, else the
+    server's major version).
     """
-    cmd = ["pg_restore", "--no-owner", "-x", "-j", str(jobs), "-d", dbname]
+    server_version = None if pg_bin_dir is not None else server_version_num(dbname)
+    pg_restore = pg_client("pg_restore", server_version, pg_bin_dir)
+    logger.info("restoring %s with %s", dbname, pg_restore)
+    cmd = [pg_restore, "--no-owner", "-x", "-j", str(jobs), "-d", dbname]
     if role:
         cmd.extend(["--role", role])
     if verbose:
         cmd.append("-v")
-    cmd.append(str(backup))
-    logger.debug("running: %s", " ".join(cmd))
-    # Fixed argv[0] (pg_restore); DB name / backup path are the wrapper's whole point.
-    return subprocess.run(cmd, check=False).returncode  # noqa: S603
+    with tempfile.NamedTemporaryFile("w", prefix="odoo-db-restore-", suffix=".list") as toc:
+        if skip_extension_comments:
+            toc.write(restore_list_without_extension_comments(backup, pg_restore=pg_restore))
+            toc.flush()
+            cmd.extend(["-L", toc.name])
+        cmd.append(str(backup))
+        logger.debug("running: %s", " ".join(cmd))
+        # argv[0] is a pg_restore path from pg_client; DB name / backup path are the wrapper's whole point.
+        return subprocess.run(cmd, check=False).returncode  # noqa: S603
 
 
 def reset_all_user_passwords(cur: psycopg.Cursor, password: str) -> None:

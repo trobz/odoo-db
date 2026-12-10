@@ -5,12 +5,14 @@ from datetime import datetime
 
 import psycopg
 import psycopg.sql
+import pytest
 import typer
 from typer.testing import CliRunner
 
 from odoo_db import db
 from odoo_db.db import (
     _NEUTRALIZE_SURFACES,
+    _TEST_MAIL_CATCHER_SQL,
     NEUTRALIZED,
     NOT_NEUTRALIZED,
     PARTIAL,
@@ -20,6 +22,7 @@ from odoo_db.db import (
     _is_alias_domain_migration_pending,
     _is_legacy_mail_config_configured,
     _is_neutralization_stub_mail_server,
+    _is_test_mail_catcher,
     _live_neutralize_surfaces,
     _localize,
     _mime_family,
@@ -1584,8 +1587,53 @@ def test_base_crons_and_relays_lead_the_surfaces():
 
     # the stub is active by design and a catcher never relays, so neither is
     # a way out; flagging them would only teach the reader to skim
-    for dead_end in ("invalid", "mailhog", "mailpit", "maildev"):
-        assert f"'{dead_end}'" in surfaces["ir_mail_server"]
+    assert "'invalid'" in surfaces["ir_mail_server"]
+    assert _TEST_MAIL_CATCHER_SQL in surfaces["ir_mail_server"]
+
+
+# (name, smtp_host, catcher?) -- the cases `_is_test_mail_catcher` decides;
+# the SQL predicate has to decide them the same way
+_MAIL_SERVER_CASES = [
+    ("Primary", "mailhog-acme18-staging", True),  # per-database catcher
+    ("mailhog", "smtp.example.com", True),  # name marker, as in Python
+    ("Primary", "mailhog", True),
+    ("Primary", "MailPit.internal", True),
+    ("Primary", "sandbox.smtp.mailtrap.io", True),
+    ("Primary", "smtp.ethereal.email", True),
+    ("Primary", "smtp.example.com", False),
+    ("Primary", "maildevices.com", False),  # substring, not token
+    ("Primary", "live.smtp.mailtrap.io", False),  # Mailtrap's real sender
+    (None, None, False),
+]
+
+
+@pytest.mark.parametrize(("name", "host", "catcher"), _MAIL_SERVER_CASES)
+def test_mail_catcher_cases_match_the_python_helper(name, host, catcher):
+    assert _is_test_mail_catcher(name, host) is catcher
+
+
+def test_mail_catcher_sql_agrees_with_the_python_helper():
+    """A per-database `mailhog-<env>-<db>` catcher used to count as a live
+    relay, because the SQL matched exact hosts while the Python helper
+    matched tokens: every copy neutralized that way read as partial."""
+    try:
+        conn = psycopg.connect(dbname="postgres", autocommit=True)
+    except psycopg.OperationalError:
+        pytest.skip("no PostgreSQL server reachable")
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            "CREATE TEMP TABLE ir_mail_server (id serial, name text, smtp_host text, active boolean DEFAULT true)"
+        )
+        for name, host, _catcher in _MAIL_SERVER_CASES:
+            cur.execute("INSERT INTO ir_mail_server (name, smtp_host) VALUES (%s, %s)", (name, host))
+        cur.execute("INSERT INTO ir_mail_server (name, smtp_host) VALUES ('stub', 'invalid')")
+        cur.execute("INSERT INTO ir_mail_server (name, smtp_host, active) VALUES ('off', 'smtp.example.com', false)")
+        surfaces = {table: condition for table, condition, _reach in _NEUTRALIZE_SURFACES}
+        where = psycopg.sql.SQL(surfaces["ir_mail_server"])  # ty: ignore[invalid-argument-type]
+        cur.execute(psycopg.sql.SQL("SELECT name, smtp_host FROM ir_mail_server WHERE {} ORDER BY id").format(where))
+        live = cur.fetchall()
+
+    assert live == [(n, h) for n, h, catcher in _MAIL_SERVER_CASES if not catcher]
 
 
 def test_both_payment_table_names_are_covered():
@@ -2066,7 +2114,9 @@ def test_restore_cli_handover_order_with_role(monkeypatch, tmp_path):
     monkeypatch.setattr(
         db,
         "run_pg_restore",
-        lambda dbname, path, jobs=1, verbose=False, role=None: events.append(("pg_restore", dbname, role)) or 0,
+        lambda dbname, path, jobs=1, verbose=False, role=None, skip_extension_comments=False, pg_bin_dir=None: (
+            events.append(("pg_restore", dbname, role, skip_extension_comments)) or 0
+        ),
     )
     monkeypatch.setattr(
         db,
@@ -2082,7 +2132,8 @@ def test_restore_cli_handover_order_with_role(monkeypatch, tmp_path):
         ("revoke_connect", "demo_db"),
         ("grant_restore_create", "odoo-demo"),
         ("commit",),
-        ("pg_restore", "demo_db", "odoo-demo"),
+        # non-superuser: COMMENT ON EXTENSION entries are left out
+        ("pg_restore", "demo_db", "odoo-demo", True),
         ("handover", "demo_db", "odoo-demo"),
     ]
 
@@ -2111,3 +2162,32 @@ def test_restore_cli_rejects_unknown_role_before_dropping(monkeypatch, tmp_path)
     assert "does not exist" in result.output
     assert "Error: 1" not in result.output
     assert dropped == []
+
+
+@pytest.mark.parametrize(
+    ("columns", "rows", "live"),
+    [
+        # 13+: state
+        ("state text", ["test", "disabled", "enabled"], 1),
+        # 12 and earlier: environment only
+        ("environment text", ["test", "test"], 0),
+        ("environment text", ["test", "prod"], 1),
+    ],
+)
+def test_payment_acquirer_surface_reads_both_schemas(columns, rows, live):
+    """`state` only exists from Odoo 13; on 12 the acquirer says `environment`.
+    Naming `state` outright made the count fail there, and an uncounted
+    surface kept every clean Odoo 12 copy at `partial`."""
+    try:
+        conn = psycopg.connect(dbname="postgres")  # _count_rows needs a transaction
+    except psycopg.OperationalError:
+        pytest.skip("no PostgreSQL server reachable")
+    where = {table: condition for table, condition, _reach in _NEUTRALIZE_SURFACES}["payment_acquirer"]
+    column = columns.split()[0]
+    with conn, conn.cursor() as cur:
+        create = psycopg.sql.SQL("CREATE TEMP TABLE payment_acquirer (id serial, {})")
+        cur.execute(create.format(psycopg.sql.SQL(columns)))
+        insert = psycopg.sql.SQL("INSERT INTO payment_acquirer ({}) VALUES (%s)")
+        for value in rows:
+            cur.execute(insert.format(psycopg.sql.Identifier(column)), (value,))
+        assert _count_rows(cur, "payment_acquirer", where=where) == live

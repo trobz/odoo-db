@@ -43,6 +43,7 @@ def restore_env(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "grant_restore_create", lambda *args: None)
     monkeypatch.setattr(db, "run_pg_restore", lambda *args, **kwargs: 0)
     monkeypatch.setattr(db, "handover_database", lambda *args: events.append("handover"))
+    monkeypatch.setattr(db, "grant_connect", lambda cur, name, role: events.append(("grant_connect", role)))
     return ["restore", str(backup), "--db", "demo_db", "--role", "odoo-demo"], events
 
 
@@ -352,3 +353,211 @@ def test_live_handover_rolls_back_owner_change(live_restore):
         assert (
             conn.execute("SELECT datdba, datacl FROM pg_database WHERE datname = %s", (target,)).fetchone() == original
         )
+
+
+# ---------------------------------------------------------------------------
+# --no-handover / handover / --no-input / extension comments / --force (odoo-ops)
+# ---------------------------------------------------------------------------
+
+
+def test_no_handover_needs_role(restore_env):
+    args, events = restore_env
+    result = runner.invoke(app, [*args[:-2], "--no-handover"])
+    assert result.exit_code == 1
+    assert "--no-handover needs --role" in result.output
+    assert not events
+
+
+def test_no_handover_grants_connect_to_role_only(restore_env):
+    args, events = restore_env
+    result = runner.invoke(app, [*args, "--no-handover"])
+    assert result.exit_code == 0, result.output
+    assert "handover" not in events
+    assert events[-1] == ("grant_connect", "odoo-demo")
+    assert "not handed over (--no-handover)" in result.output
+    assert "odoo-db handover demo_db --role odoo-demo" in result.output
+    assert "retained without handover" not in result.output
+
+
+def test_no_input_keeps_database_without_prompting(restore_env, monkeypatch):
+    args, events = restore_env
+    monkeypatch.setattr(db, "run_pg_restore", lambda *args, **kwargs: 7)
+    # No input given: a prompt would abort the CLI runner.
+    result = runner.invoke(app, [*args, "--no-input", "--no-handover"])
+    assert result.exit_code == 7
+    assert "Drop the newly created" not in result.output
+    assert "Keeping 'demo_db' for inspection (--no-input)" in result.output
+    assert "drop" not in events
+    assert "retained without handover" in result.output
+
+
+@pytest.mark.parametrize(("superuser", "skip"), [(False, True), (True, False)])
+def test_extension_comments_skipped_for_non_superusers_only(restore_env, monkeypatch, superuser, skip):
+    args, _ = restore_env
+    calls = []
+    monkeypatch.setattr(db, "is_superuser", lambda cur: superuser)
+    monkeypatch.setattr(db, "create_restore_role", lambda cur: "odoo_db_restore_test")
+    monkeypatch.setattr(db, "release_restore_role", lambda *args: None)
+    monkeypatch.setattr(db, "run_pg_restore", lambda *args, **kwargs: calls.append(kwargs) or 0)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert calls[0]["skip_extension_comments"] is skip
+
+
+def test_run_pg_restore_uses_filtered_list(monkeypatch, tmp_path):
+    backup = tmp_path / "demo.pgdump"
+    calls = []
+
+    class Done:
+        returncode = 0
+        stdout = (
+            "; Archive created at 2026-12-07\n"
+            "3; 3079 16385 EXTENSION - unaccent\n"
+            "4216; 0 0 COMMENT - EXTENSION unaccent\n"
+            "220; 1259 16390 TABLE public res_users odoo\n"
+        )
+
+    def fake_run(cmd, check=False, capture_output=False, text=False):
+        if "-L" in cmd:
+            calls.append(pathlib_read(cmd[cmd.index("-L") + 1]))
+        calls.append(cmd)
+        return Done()
+
+    monkeypatch.setattr(db.subprocess, "run", fake_run)
+    assert db.run_pg_restore("demo", backup, skip_extension_comments=True) == 0
+    toc = calls[-2]
+    assert "EXTENSION - unaccent" in toc
+    assert "COMMENT - EXTENSION" not in toc
+    assert "TABLE public res_users" in toc
+    assert calls[-1][-1] == str(backup)
+
+
+def test_run_pg_restore_picks_server_client(monkeypatch, tmp_path):
+    backup = tmp_path / "demo.pgdump"
+    seen = []
+
+    class Done:
+        returncode = 0
+        stdout = ""
+
+    monkeypatch.setattr(db, "server_version_num", lambda dbname: 140025)
+    monkeypatch.setattr(db, "pg_client", lambda name, server, bin_dir=None: f"{bin_dir or '/pg14'}/{name}@{server}")
+    monkeypatch.setattr(db.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or Done())
+
+    assert db.run_pg_restore("demo", backup, skip_extension_comments=True) == 0
+    assert seen[0][0] == "/pg14/pg_restore@140025"
+    assert seen[1][0] == "/pg14/pg_restore@140025"
+
+    seen.clear()
+    assert db.run_pg_restore("demo", backup, pg_bin_dir=tmp_path) == 0
+    assert seen[0][0] == f"{tmp_path}/pg_restore@None"
+
+
+def pathlib_read(path):
+    from pathlib import Path
+
+    return Path(path).read_text()
+
+
+def test_handover_command_validates_before_changing_anything(monkeypatch):
+    events = []
+
+    class Conn:
+        def cursor(self):
+            return nullcontext(self)
+
+    monkeypatch.setattr(db, "admin_connect", lambda: nullcontext(Conn()))
+    monkeypatch.setattr(db, "db_exists", lambda cur, name: name == "demo_db")
+    monkeypatch.setattr(db, "role_exists", lambda cur, role: role == "odoo-demo")
+    monkeypatch.setattr(db, "database_owner", lambda cur, name: "operator")
+    monkeypatch.setattr(db, "handover_database", lambda cur, name, role: events.append((name, role)))
+
+    missing_db = runner.invoke(app, ["handover", "nope", "--role", "odoo-demo"])
+    assert missing_db.exit_code == 1
+    assert "database 'nope' does not exist" in missing_db.output
+    missing_role = runner.invoke(app, ["handover", "demo_db", "--role", "nobody"])
+    assert missing_role.exit_code == 1
+    assert "role 'nobody' does not exist" in missing_role.output
+    assert not events
+
+    ok = runner.invoke(app, ["handover", "demo_db", "--role", "odoo-demo"])
+    assert ok.exit_code == 0, ok.output
+    assert events == [("demo_db", "odoo-demo")]
+    assert "was owned by operator" in ok.output
+
+
+def test_live_no_handover_then_handover(live_restore):
+    source, target, role, _, backup = live_restore
+    db.run_pg_dump(source, backup)
+    result = runner.invoke(app, ["restore", str(backup), "--db", target, "--role", role, "--no-handover"])
+    assert result.exit_code == 0, result.output
+    with db.admin_connect() as conn:
+        owner = conn.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (target,))
+        assert owner.fetchone() == (conn.info.user,)
+        assert conn.execute("SELECT has_database_privilege(%s, %s, 'CONNECT')", (role, target)).fetchone() == (True,)
+        # PUBLIC still revoked: another ordinary role cannot connect, so Odoo does not list it.
+        conn.execute("CREATE ROLE odoo_db_test_other NOLOGIN")
+        try:
+            assert conn.execute(
+                "SELECT has_database_privilege('odoo_db_test_other', %s, 'CONNECT')", (target,)
+            ).fetchone() == (False,)
+        finally:
+            conn.execute("DROP ROLE odoo_db_test_other")
+    with db.cursor(target) as cur:
+        cur.execute("SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'res_users'")
+        assert cur.fetchone() == (role,)
+        # What an upgrade run as the role needs before the handover: new tables,
+        # trusted extensions. Explicit grants, not PUBLIC's (gone on PostgreSQL 15+).
+        cur.execute("SELECT nspacl::text FROM pg_namespace WHERE nspname = 'public'")
+        assert f"{role}=C" in cur.fetchone()[0]
+        cur.execute("SELECT has_database_privilege(%s, %s, 'CREATE')", (role, target))
+        assert cur.fetchone() == (True,)
+        cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+        cur.execute("CREATE TABLE ir_new_model (id integer)")
+        cur.execute("RESET ROLE")
+
+    result = runner.invoke(app, ["handover", target, "--role", role])
+    assert result.exit_code == 0, result.output
+    with db.admin_connect() as conn:
+        owner = conn.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (target,))
+        assert owner.fetchone() == (role,)
+        acl = conn.execute("SELECT datacl::text FROM pg_database WHERE datname = %s", (target,)).fetchone()[0]
+        public = next(e for e in acl.strip("{}").split(",") if e.startswith("="))
+        assert "c" in public.split("/")[0]  # CONNECT granted to PUBLIC
+
+
+def test_live_force_drops_a_database_with_open_sessions(live_restore):
+    source, target, role, _, backup = live_restore
+    db.run_pg_dump(source, backup)
+    assert runner.invoke(app, ["restore", str(backup), "--db", target, "--role", role]).exit_code == 0
+    with psycopg.connect(f"dbname={target}") as session:
+        session.execute("SELECT 1")
+        result = runner.invoke(app, ["restore", str(backup), "--db", target, "--role", role, "--force"])
+        assert result.exit_code == 0, result.output
+        with pytest.raises(psycopg.OperationalError):
+            session.execute("SELECT 1")
+
+
+def test_live_extension_comments_filtered_from_list(live_restore):
+    source, _, _, _, backup = live_restore
+    with db.cursor(source) as cur:
+        cur.execute("CREATE EXTENSION file_fdw")
+        cur.execute("COMMENT ON EXTENSION file_fdw IS 'odoo-db test'")
+    db.run_pg_dump(source, backup)
+    full = db.subprocess.run(["pg_restore", "-l", str(backup)], capture_output=True, text=True, check=True).stdout
+    assert "COMMENT - EXTENSION file_fdw" in full
+    filtered = db.restore_list_without_extension_comments(backup)
+    assert "COMMENT - EXTENSION" not in filtered
+    assert "EXTENSION - file_fdw" in filtered
+
+
+def test_live_dump_is_atomic(live_restore):
+    source, _, _, _, backup = live_restore
+    db.run_pg_dump(source, backup)
+    assert backup.is_file()
+    assert not db.partial_dump_path(backup).exists()
+    missing = backup.with_name("missing.pgdump")
+    with pytest.raises(db.subprocess.CalledProcessError):
+        db.run_pg_dump("odoo_db_test_no_such_database", missing)
+    assert not missing.exists()
+    assert not db.partial_dump_path(missing).exists()
