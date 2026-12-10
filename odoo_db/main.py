@@ -2054,6 +2054,17 @@ def restore(
             help="Never prompt: on a pg_restore failure, keep the new database instead of asking whether to drop it.",
         ),
     ] = False,
+    pg_bin_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--pg-bin-dir",
+            envvar="ODOO_DB_PG_BIN_DIR",
+            help=(
+                "Directory of the pg_restore to run. Default: /usr/lib/postgresql/<server major>/bin "
+                "when installed, else pg_restore from PATH."
+            ),
+        ),
+    ] = None,
 ):
     """Restore a pg_dump backup into a new database using pg_restore."""
     if not backup_path.exists():
@@ -2113,6 +2124,7 @@ def restore(
                 # A non-superuser cannot comment on the extensions template1 gave
                 # the new database: pg_restore would fail on that statement alone.
                 skip_extension_comments=not superuser,
+                pg_bin_dir=pg_bin_dir,
             )
             if rc != 0:
                 typer.echo(f"pg_restore exited with code {rc}. The database may be incomplete.", err=True)

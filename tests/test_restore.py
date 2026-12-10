@@ -432,6 +432,27 @@ def test_run_pg_restore_uses_filtered_list(monkeypatch, tmp_path):
     assert calls[-1][-1] == str(backup)
 
 
+def test_run_pg_restore_picks_server_client(monkeypatch, tmp_path):
+    backup = tmp_path / "demo.pgdump"
+    seen = []
+
+    class Done:
+        returncode = 0
+        stdout = ""
+
+    monkeypatch.setattr(db, "server_version_num", lambda dbname: 140025)
+    monkeypatch.setattr(db, "pg_client", lambda name, server, bin_dir=None: f"{bin_dir or '/pg14'}/{name}@{server}")
+    monkeypatch.setattr(db.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or Done())
+
+    assert db.run_pg_restore("demo", backup, skip_extension_comments=True) == 0
+    assert seen[0][0] == "/pg14/pg_restore@140025"
+    assert seen[1][0] == "/pg14/pg_restore@140025"
+
+    seen.clear()
+    assert db.run_pg_restore("demo", backup, pg_bin_dir=tmp_path) == 0
+    assert seen[0][0] == f"{tmp_path}/pg_restore@None"
+
+
 def pathlib_read(path):
     from pathlib import Path
 

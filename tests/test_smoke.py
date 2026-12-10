@@ -2114,7 +2114,7 @@ def test_restore_cli_handover_order_with_role(monkeypatch, tmp_path):
     monkeypatch.setattr(
         db,
         "run_pg_restore",
-        lambda dbname, path, jobs=1, verbose=False, role=None, skip_extension_comments=False: (
+        lambda dbname, path, jobs=1, verbose=False, role=None, skip_extension_comments=False, pg_bin_dir=None: (
             events.append(("pg_restore", dbname, role, skip_extension_comments)) or 0
         ),
     )

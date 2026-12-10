@@ -4469,16 +4469,16 @@ def run_pg_dump(
     partial.replace(output)
 
 
-def restore_list_without_extension_comments(backup: Path) -> str:
+def restore_list_without_extension_comments(backup: Path, pg_restore: str = "pg_restore") -> str:
     """The `pg_restore -l` table of contents of `backup`, minus `COMMENT - EXTENSION` entries.
 
     Extensions of a new database come from template1, owned by the
     superuser that created them; a non-superuser restore cannot comment on
     them and pg_restore then exits non-zero for a harmless statement.
     """
-    # Fixed argv[0] (pg_restore); the backup path is the wrapper's whole point.
+    # argv[0] is a pg_restore path from pg_client; the backup path is the wrapper's whole point.
     toc = subprocess.run(  # noqa: S603
-        ["pg_restore", "-l", str(backup)],  # noqa: S607
+        [pg_restore, "-l", str(backup)],
         check=True,
         capture_output=True,
         text=True,
@@ -4493,6 +4493,7 @@ def run_pg_restore(
     verbose: bool = False,
     role: str | None = None,
     skip_extension_comments: bool = False,
+    pg_bin_dir: Path | None = None,
 ) -> int:
     """Restore `backup` into `dbname`. Returns pg_restore's exit code.
 
@@ -4500,20 +4501,26 @@ def run_pg_restore(
     freshly created database. `skip_extension_comments` restores from a
     table of contents without the `COMMENT - EXTENSION` entries (see
     `restore_list_without_extension_comments`).
+
+    The pg_restore binary is chosen by `pg_client` (`pg_bin_dir`, else the
+    server's major version).
     """
-    cmd = ["pg_restore", "--no-owner", "-x", "-j", str(jobs), "-d", dbname]
+    server_version = None if pg_bin_dir is not None else server_version_num(dbname)
+    pg_restore = pg_client("pg_restore", server_version, pg_bin_dir)
+    logger.info("restoring %s with %s", dbname, pg_restore)
+    cmd = [pg_restore, "--no-owner", "-x", "-j", str(jobs), "-d", dbname]
     if role:
         cmd.extend(["--role", role])
     if verbose:
         cmd.append("-v")
     with tempfile.NamedTemporaryFile("w", prefix="odoo-db-restore-", suffix=".list") as toc:
         if skip_extension_comments:
-            toc.write(restore_list_without_extension_comments(backup))
+            toc.write(restore_list_without_extension_comments(backup, pg_restore=pg_restore))
             toc.flush()
             cmd.extend(["-L", toc.name])
         cmd.append(str(backup))
         logger.debug("running: %s", " ".join(cmd))
-        # Fixed argv[0] (pg_restore); DB name / backup path are the wrapper's whole point.
+        # argv[0] is a pg_restore path from pg_client; DB name / backup path are the wrapper's whole point.
         return subprocess.run(cmd, check=False).returncode  # noqa: S603
 
 
