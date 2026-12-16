@@ -620,6 +620,39 @@ dump won't tell you):
   before. `run_pg_dump` writes `<output>.part` and renames on success.
   `_handle_errors` passes `typer.Exit` through, preserving restore exit codes
   and avoiding the stray `Error: 1` after an already-reported validation failure.
+- `create` / `copy` / `drop` extend the write-side primitives so operators can
+  create, clone, and drop databases on hosts where Odoo instance roles are
+  `NOSUPERUSER NOCREATEDB NOCREATEROLE`. All three accept `--instance DIR`
+  (`db.resolve_instance`, probing `config/odoo.conf` → `config/server.conf` →
+  `config/dev.conf` with `interpolation=None` for `db_user`, `db_template`,
+  `data_dir` and `.venv/bin/odoo`|`odoo-bin` + `click-odoo-update`). `create`
+  splits creation into Job 1 (operator creates an isolated DB from
+  `--template` / `db_template` in config / `template1` default, ensuring
+  `pg_trgm`, immutable `unaccent`, and available `vector`, grants `CONNECT`
+  + `CREATE` to the instance role; resuming an existing DB requires
+  `--unless-initialized`, verifies `is_db_empty`, and calls `isolate_database`)
+  and Job 2 (runs `<instance>/.venv/bin/odoo` offline with `--no-http` as the
+  instance role, propagating `--role` via `--db_user` and a temp config for
+  `click-odoo-update`, translating `--demo`/`--no-demo` to `--without-demo=all`
+  on Odoo ≤18 vs `--with-demo` on 19+, demo **off** by default). Optional
+  `--country` / `--admin-login` (default `admin`) / `ODOO_DB_ADMIN_PASSWORD`
+  (auto-generated via `secrets.token_urlsafe(24)` and printed if omitted) run via `odoo shell`
+  passing secrets through env vars (never argv) *before* `--bundle`, then
+  `db.verify_created_database` checks `ir_module_module`, demo flag, country,
+  and admin login directly in SQL before calling `handover_database` (or
+  leaving isolated with `--no-handover`). `copy` rejects `source == dest` and
+  validates `--role` before `--force` may drop `dest`, preserves `source`'s
+  owner by default (`db.database_owner`), transfers database-local object
+  ownership (`reassign_database_objects`, never blanket `REASSIGN OWNED`) when
+  `--role` differs from `source`'s owner, resets `database.uuid`/
+  `database.secret`/`enterprise_code`/`expiration_*` directly in SQL
+  (`reset_copy_config_parameters`, no Odoo Python needed), and copies the
+  filestore via `rsync -a --delete-delay` (optional `--hardlink` for
+  `--link-dest`, with `filestore_db_path` preventing path traversal and
+  resolving `--link-dest` to an absolute path, replacing existing dest on
+  `--force`). `drop` validates `filestore_db_path`, prompts for confirmation
+  by default (`--yes`/`-y` to skip), wraps `db.drop_database(force=...)`, and
+  optionally removes the filestore.
 - `bloat` uses a two-tier engine. **Estimate (always):** statistical guess
   from `pg_class` (`relpages`/`reltuples`) + `pg_stats` avg column widths — no
   extension, any role, but coarse and stale-stats-sensitive; per-row overhead
