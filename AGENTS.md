@@ -661,9 +661,10 @@ dump won't tell you):
   role (`reassign_database_objects(dcur, None, target_owner)`, handling
   `--no-handover` sources where `datdba` is the operator while tables are owned
   by the instance role, never blanket `REASSIGN OWNED`), resets `database.uuid`/
-  `database.secret`/`enterprise_code`/`expiration_*`/`web.base.url`/
-  `web.base.url.freeze` directly in SQL (`reset_copy_config_parameters`, no
-  Odoo Python needed), and copies the filestore via `rsync -a --delete-delay`
+  `database.secret`/`enterprise_code`/`expiration_*`, resets `web.base.url` to
+  `http://localhost:8069` (not deleted, so `get_base_url()` never returns
+  `False`), and deletes `web.base.url.freeze` directly in SQL
+  (`reset_copy_config_parameters`, no Odoo Python needed), and copies the filestore via `rsync -a --delete-delay`
   (optional `--hardlink` for `--link-dest`, with `filestore_db_path` preventing
   path traversal and resolving `--link-dest` to an absolute path, replacing
   existing dest on `--force`). `drop` validates `filestore_db_path`, prompts

@@ -487,20 +487,22 @@ def test_verify_created_database_country_joins_res_partner():
     assert "comp.country_id" not in country_queries[0]
 
 
-def test_reset_copy_config_parameters_clears_web_base_url_and_freeze():
-    executed: list[str] = []
+def test_reset_copy_config_parameters_resets_web_base_url_and_deletes_freeze():
+    executed: list[tuple[str, tuple | None]] = []
 
     class FakeCur:
         def execute(self, query, params=None):
-            executed.append(str(query))
+            executed.append((str(query), params))
 
     res = db.reset_copy_config_parameters(cast(Any, FakeCur()))
     assert res["uuid"] and res["secret"]
-    delete_queries = [q for q in executed if q.startswith("DELETE FROM ir_config_parameter")]
+    upserts = {params[0]: params[1] for q, params in executed if q.startswith("INSERT INTO") and params}
+    assert upserts["web.base.url"] == "http://localhost:8069"
+    delete_queries = [q for q, _ in executed if q.startswith("DELETE FROM ir_config_parameter")]
     assert len(delete_queries) == 1
     assert "'database.enterprise_code'" in delete_queries[0]
-    assert "'web.base.url'" in delete_queries[0]
     assert "'web.base.url.freeze'" in delete_queries[0]
+    assert "'web.base.url'" not in delete_queries[0]
 
 
 def test_temp_database_name_respects_pg_identifier_limit():

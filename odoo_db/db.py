@@ -5135,22 +5135,24 @@ def reset_copy_config_parameters(cur: psycopg.Cursor) -> dict[str, str]:
     """Reset copy-sensitive ir_config_parameter rows directly in SQL.
 
     Mirrors click-odoo-contrib's reset_config_parameters without needing an Odoo
-    Python runtime: generates fresh database.uuid and database.secret, drops
-    database.enterprise_code, web.base.url, and web.base.url.freeze, and resets
-    expiration_reason/expiration_date.
+    Python runtime: generates fresh database.uuid and database.secret, resets
+    web.base.url to http://localhost:8069 (so get_base_url() never returns False
+    before an admin logs in), drops database.enterprise_code and
+    web.base.url.freeze, and resets expiration_reason/expiration_date.
     """
     new_uuid = str(uuid.uuid4())
     new_secret = str(uuid.uuid4())
-    for key, value in (("database.uuid", new_uuid), ("database.secret", new_secret)):
+    for key, value in (
+        ("database.uuid", new_uuid),
+        ("database.secret", new_secret),
+        ("web.base.url", "http://localhost:8069"),
+    ):
         cur.execute(
             "INSERT INTO ir_config_parameter (key, value) VALUES (%s, %s) "
             "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
             (key, value),
         )
-    cur.execute(
-        "DELETE FROM ir_config_parameter "
-        "WHERE key IN ('database.enterprise_code', 'web.base.url', 'web.base.url.freeze')"
-    )
+    cur.execute("DELETE FROM ir_config_parameter WHERE key IN ('database.enterprise_code', 'web.base.url.freeze')")
     cur.execute(
         "UPDATE ir_config_parameter SET value = 'copy' WHERE key = 'database.expiration_reason' AND value != 'demo'"
     )
