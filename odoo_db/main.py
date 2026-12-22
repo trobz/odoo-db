@@ -2221,6 +2221,741 @@ def handover(
 
 
 # ---------------------------------------------------------------------------
+# create / copy / drop
+# ---------------------------------------------------------------------------
+
+
+def _create_isolation_note(db_name: str, role: str) -> None:
+    typer.echo(
+        f"Database {db_name!r} was left isolated (owned by operator, PUBLIC CONNECT revoked). "
+        f"Drop it with `odoo-db drop --force {db_name}` before re-running, or finish manually with:\n"
+        f"  {db.restore_recovery_sql(db_name, role)}",
+        err=True,
+    )
+
+
+def _prepare_create_database(
+    db_name: str,
+    target_role: str,
+    *,
+    template: str,
+    odoo_major: int | None,
+    unless_exists: bool,
+    unless_initialized: bool,
+    expected_modules: list[str],
+    no_handover: bool,
+) -> bool:
+    """Job 1 of `create`: ensure an isolated empty DB with extensions exists. Returns False if skipped."""
+    with db.admin_connect() as conn, conn.cursor() as cur:
+        if not db.role_exists(cur, target_role):
+            typer.echo(f"Error: PostgreSQL role {target_role!r} does not exist.", err=True)
+            raise typer.Exit(1)
+        if db.db_exists(cur, db_name):
+            if unless_exists:
+                typer.echo(f"Database {db_name!r} already exists; skipping (--unless-exists).")
+                return False
+            with db.cursor(db_name) as dcur:
+                initialized = db.is_db_initialized(dcur)
+                empty = False if initialized else db.is_db_empty(dcur)
+                missing_mods = db.missing_installed_modules(dcur, expected_modules) if initialized else []
+            if initialized:
+                if unless_initialized:
+                    owner = db.database_owner(cur, db_name)
+                    if missing_mods:
+                        typer.echo(
+                            f"Error: database {db_name!r} has 'base' installed but is missing requested module(s): "
+                            f"{', '.join(missing_mods)} (likely an incomplete create). "
+                            f"Drop it with `odoo-db drop --force {db_name}` and re-run, or finish manually.",
+                            err=True,
+                        )
+                        raise typer.Exit(1)
+                    if not no_handover and owner is not None and owner != target_role:
+                        typer.echo(
+                            f"Error: database {db_name!r} is initialized but owned by {owner!r}, not {target_role!r} "
+                            f"(likely left isolated after an incomplete create or --no-handover). "
+                            f"Finish with `odoo-db handover {db_name} --role {target_role}` or drop with "
+                            f"`odoo-db drop --force {db_name}` and re-run.",
+                            err=True,
+                        )
+                        raise typer.Exit(1)
+                    typer.echo(f"Database {db_name!r} is already initialized; skipping (--unless-initialized).")
+                    return False
+                typer.echo(f"Error: database {db_name!r} already exists and is initialized.", err=True)
+                raise typer.Exit(1)
+            if not unless_initialized:
+                typer.echo(
+                    f"Error: database {db_name!r} already exists. "
+                    "Pass --unless-initialized to initialize an existing empty database.",
+                    err=True,
+                )
+                raise typer.Exit(1)
+            if not empty:
+                typer.echo(
+                    f"Error: database {db_name!r} already exists and is not empty (contains non-Odoo objects); "
+                    "refusing to initialize.",
+                    err=True,
+                )
+                raise typer.Exit(1)
+            typer.echo(f"Database {db_name!r} exists and is empty; isolating and continuing bootstrap...")
+            db.isolate_database(cur, db_name)
+        else:
+            if template != "template0":
+                enc = db.template_encoding(cur, template)
+                if enc is not None and enc.upper() != "UTF8":
+                    typer.echo(
+                        f"Error: template database {template!r} has encoding {enc!r}, expected 'UTF8'. "
+                        f"Fix {template!r} or pass --template template0.",
+                        err=True,
+                    )
+                    raise typer.Exit(1)
+            typer.echo(f"Creating empty database {db_name} (template={template})...")
+            db.create_empty_database(cur, db_name, template=template)
+            db.revoke_connect(cur, db_name)
+        db.grant_connect(cur, db_name, target_role)
+
+    with db.cursor(db_name) as dcur:
+        db.grant_restore_create(dcur, db_name, target_role)
+        ext_warnings = db.setup_odoo_extensions(dcur, odoo_major=odoo_major)
+        dcur.connection.commit()
+    for msg in ext_warnings:
+        typer.echo(f"Warning: {msg}", err=True)
+    return True
+
+
+def _run_create_bootstrap(
+    cfg: db.InstanceConfig,
+    instance: Path,
+    db_name: str,
+    target_role: str,
+    *,
+    major: int | None,
+    module_list: list[str],
+    bundle_list: list[str],
+    demo: bool,
+    lang: str | None,
+    country: str | None,
+    admin_login: str | None,
+    admin_password: str | None,
+    generated_password: bool,
+    compute_hashes: bool,
+) -> None:
+    """Job 2 of `create`: run offline Odoo init, optional config/bundle, and hash baseline."""
+    if cfg.odoo_bin is None or cfg.config_path is None:
+        raise typer.Exit(1)
+    init_cmd = db.odoo_init_command(
+        cfg.odoo_bin,
+        cfg.config_path,
+        db_name,
+        module_list,
+        major=major,
+        demo=demo,
+        lang=lang,
+        db_user=target_role,
+    )
+    typer.echo(f"Bootstrapping {db_name} with {','.join(module_list)} (demo={'on' if demo else 'off'})...")
+    rc = db.run_odoo_command(init_cmd)
+    if rc != 0:
+        typer.echo(f"Error: Odoo bootstrap exited with code {rc}.", err=True)
+        _create_isolation_note(db_name, target_role)
+        raise typer.Exit(rc)
+
+    typer.echo(f"Configuring {db_name} (country/admin)...")
+    rc = db.configure_created_database(
+        cfg.odoo_bin,
+        cfg.config_path,
+        db_name,
+        country=country,
+        admin_login=admin_login,
+        admin_password=admin_password,
+        db_user=target_role,
+    )
+    if rc != 0:
+        typer.echo(f"Error: Odoo configuration step exited with code {rc}.", err=True)
+        _create_isolation_note(db_name, target_role)
+        raise typer.Exit(rc)
+    if generated_password and admin_password:
+        typer.echo(f"Generated password for {admin_login!r}: {admin_password}")
+
+    if bundle_list:
+        bundle_cmd = db.odoo_init_command(
+            cfg.odoo_bin,
+            cfg.config_path,
+            db_name,
+            bundle_list,
+            major=major,
+            demo=demo,
+            db_user=target_role,
+        )
+        typer.echo(f"Installing bundle {','.join(bundle_list)} on {db_name}...")
+        rc = db.run_odoo_command(bundle_cmd)
+        if rc != 0:
+            typer.echo(f"Error: bundle install exited with code {rc}.", err=True)
+            _create_isolation_note(db_name, target_role)
+            raise typer.Exit(rc)
+
+    if compute_hashes:
+        if cfg.click_odoo_update is None:
+            typer.echo(
+                f"Warning: --compute-hashes requested but click-odoo-update not found in {instance / '.venv' / 'bin'}.",
+                err=True,
+            )
+        elif target_role != cfg.db_user:
+            with db.config_with_db_user(cfg.config_path, target_role) as tmp_conf:
+                rc = db.run_odoo_command([
+                    str(cfg.click_odoo_update),
+                    "-c",
+                    str(tmp_conf),
+                    "--database",
+                    db_name,
+                    "--only-compute-hashes",
+                ])
+            if rc != 0:
+                typer.echo(f"Error: click-odoo-update --only-compute-hashes exited with code {rc}.", err=True)
+                _create_isolation_note(db_name, target_role)
+                raise typer.Exit(rc)
+        else:
+            rc = db.run_odoo_command([
+                str(cfg.click_odoo_update),
+                "-c",
+                str(cfg.config_path),
+                "--database",
+                db_name,
+                "--only-compute-hashes",
+            ])
+            if rc != 0:
+                typer.echo(f"Error: click-odoo-update --only-compute-hashes exited with code {rc}.", err=True)
+                _create_isolation_note(db_name, target_role)
+                raise typer.Exit(rc)
+
+
+@app.command()
+def create(
+    db_name: Annotated[str, typer.Argument(metavar="DB")],
+    instance: Annotated[
+        Path,
+        typer.Option(
+            "--instance",
+            "-I",
+            help="Odoo instance directory (reads config/{odoo,server,dev}.conf and .venv/bin/ for odoo).",
+        ),
+    ],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to odoo.conf (default: <instance>/config/odoo.conf)."),
+    ] = None,
+    role: Annotated[
+        str | None,
+        typer.Option("--role", help="PostgreSQL role to own the database (default: db_user from odoo.conf)."),
+    ] = None,
+    modules: Annotated[
+        str,
+        typer.Option("--modules", "-m", help="Comma-separated modules to install during initial bootstrap."),
+    ] = "base",
+    bundle: Annotated[
+        str | None,
+        typer.Option(
+            "--bundle",
+            help="Project bundle module(s) (comma-separated) installed after --country / --admin-login setup.",
+        ),
+    ] = None,
+    demo: Annotated[
+        bool,
+        typer.Option(
+            "--demo/--no-demo",
+            help="Load Odoo demo data (off by default; translates --without-demo=all vs --with-demo by Odoo version).",
+        ),
+    ] = False,
+    lang: Annotated[
+        str | None,
+        typer.Option("--lang", help="Language code to load during bootstrap (e.g. fr_FR)."),
+    ] = None,
+    country: Annotated[
+        str | None,
+        typer.Option("--country", help="ISO 3166-1 alpha-2 country code for the main company (e.g. FR, VN)."),
+    ] = None,
+    admin_login: Annotated[
+        str,
+        typer.Option("--admin-login", help="Login to set on base.user_admin."),
+    ] = "admin",
+    admin_password: Annotated[
+        str | None,
+        typer.Option(
+            "--admin-password",
+            envvar="ODOO_DB_ADMIN_PASSWORD",
+            help="Password for base.user_admin (prefer ODOO_DB_ADMIN_PASSWORD env var; generated if omitted).",
+        ),
+    ] = None,
+    template: Annotated[
+        str | None,
+        typer.Option(
+            "--template",
+            help="PostgreSQL template database (default: db_template from odoo.conf, else template1).",
+        ),
+    ] = None,
+    no_handover: Annotated[
+        bool,
+        typer.Option(
+            "--no-handover",
+            help="Stop before handover: keep DB operator-owned with CONNECT to role only so Odoo does not list it yet. "
+            "Finish with `odoo-db handover`.",
+        ),
+    ] = False,
+    unless_exists: Annotated[
+        bool,
+        typer.Option("--unless-exists", help="Exit 0 without changes if the database already exists."),
+    ] = False,
+    unless_initialized: Annotated[
+        bool,
+        typer.Option(
+            "--unless-initialized",
+            help="Exit 0 if the database already exists and is initialized; if it exists and is empty, initialize it.",
+        ),
+    ] = False,
+    compute_hashes: Annotated[
+        bool,
+        typer.Option(
+            "--compute-hashes/--no-compute-hashes",
+            help="Run click-odoo-update --only-compute-hashes after init when present in <instance>/.venv/bin/.",
+        ),
+    ] = False,
+):
+    """Create and initialize a new Odoo database without requiring CREATEDB on the instance role.
+
+    Splits database creation into two least-privileged steps:
+    1. Operator superuser creates the PostgreSQL database (from db_template in config, else template1),
+       ensures extensions (pg_trgm, immutable unaccent, available vector), and isolates it from PUBLIC.
+    2. Instance .venv/bin/odoo bootstraps the database offline as the unprivileged instance role,
+       verified in SQL before ownership is handed over.
+    """
+    if unless_exists and unless_initialized:
+        typer.echo("Error: --unless-exists and --unless-initialized are mutually exclusive.", err=True)
+        raise typer.Exit(1)
+    if role == "":
+        typer.echo("Error: --role must not be empty.", err=True)
+        raise typer.Exit(1)
+
+    cfg = db.resolve_instance(instance, config)
+    if cfg.config_path is None or not cfg.config_path.is_file():
+        if config is not None:
+            typer.echo(f"Error: config file not found at {config}.", err=True)
+        else:
+            candidates = ", ".join(db.INSTANCE_CONFIG_CANDIDATES)
+            typer.echo(f"Error: none of {candidates} found in {instance / 'config'}.", err=True)
+        raise typer.Exit(1)
+    if cfg.odoo_bin is None:
+        typer.echo(f"Error: no odoo or odoo-bin executable found in {instance / '.venv' / 'bin'}.", err=True)
+        raise typer.Exit(1)
+
+    target_role = role if role is not None else cfg.db_user
+    if not target_role:
+        typer.echo("Error: could not determine PostgreSQL role (pass --role or set db_user in odoo.conf).", err=True)
+        raise typer.Exit(1)
+
+    module_list = [m.strip() for m in modules.split(",") if m.strip()]
+    if not module_list:
+        typer.echo("Error: --modules must list at least one module.", err=True)
+        raise typer.Exit(1)
+    bundle_list = [m.strip() for m in bundle.split(",") if m.strip()] if bundle else []
+    target_template = template if template is not None else (cfg.db_template or "template1")
+    generated_password = not admin_password
+    effective_admin_password = admin_password if admin_password else db.generate_admin_password()
+
+    major = db.detect_odoo_major(cfg.odoo_bin)
+
+    expected_modules = list(dict.fromkeys([*module_list, *bundle_list]))
+
+    with _handle_errors(db_name):
+        if not _prepare_create_database(
+            db_name,
+            target_role,
+            template=target_template,
+            odoo_major=major,
+            unless_exists=unless_exists,
+            unless_initialized=unless_initialized,
+            expected_modules=expected_modules,
+            no_handover=no_handover,
+        ):
+            return
+
+        _run_create_bootstrap(
+            cfg,
+            instance,
+            db_name,
+            target_role,
+            major=major,
+            module_list=module_list,
+            bundle_list=bundle_list,
+            demo=demo,
+            lang=lang,
+            country=country,
+            admin_login=admin_login,
+            admin_password=effective_admin_password,
+            generated_password=generated_password,
+            compute_hashes=compute_hashes,
+        )
+
+        with db.cursor(db_name) as dcur:
+            failures = db.verify_created_database(
+                dcur,
+                modules=expected_modules,
+                demo=demo,
+                country=country,
+                admin_login=admin_login,
+            )
+        if failures:
+            typer.echo(f"Error: post-create verification failed for {db_name!r}:", err=True)
+            for item in failures:
+                typer.echo(f"  - {item}", err=True)
+            _create_isolation_note(db_name, target_role)
+            raise typer.Exit(1)
+
+        if no_handover:
+            typer.echo(
+                f"Created {db_name} without handover (CONNECT granted to {target_role} only; "
+                f"run `odoo-db handover {db_name} --role {target_role}` when ready)."
+            )
+            return
+
+        with db.admin_connect() as conn, conn.cursor() as cur:
+            db.handover_database(cur, db_name, target_role)
+        typer.echo(f"Created {db_name} (owner: {target_role}).")
+
+
+def _resolve_filestore_for_command(
+    instance: Path | None,
+    config: Path | None,
+    filestore_dir: Path | None,
+    *,
+    filestore: bool,
+) -> Path | None:
+    """Validate explicit --instance / --config paths and resolve the filestore root."""
+    if config is not None and not config.expanduser().is_file():
+        typer.echo(f"Error: config file not found at {config}.", err=True)
+        raise typer.Exit(1)
+    if instance is not None and not instance.expanduser().is_dir():
+        typer.echo(f"Error: instance directory not found at {instance}.", err=True)
+        raise typer.Exit(1)
+    cfg = db.resolve_instance(instance, config)
+    if instance is not None and (cfg.config_path is None or not cfg.config_path.is_file()):
+        candidates = ", ".join(db.INSTANCE_CONFIG_CANDIDATES)
+        typer.echo(f"Error: none of {candidates} found in {instance / 'config'}.", err=True)
+        raise typer.Exit(1)
+    filestore_root = db.resolve_filestore_root(cfg, filestore_dir)
+    if filestore and filestore_root is None and (instance is not None or config is not None):
+        typer.echo(
+            f"Error: data_dir is not configured in {cfg.config_path}; "
+            "set data_dir, pass --filestore-dir, or pass --no-filestore.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    return filestore_root
+
+
+def _copy_db_post_steps(
+    target_db: str,
+    *,
+    reassign_to: str | None,
+    reset_params: bool,
+) -> None:
+    """Database-side post-clone steps (run while `target_db` is isolated): ownership and param reset."""
+    if reassign_to is not None:
+        with db.cursor(target_db) as dcur:
+            db.reassign_database_objects(dcur, None, reassign_to)
+            dcur.connection.commit()
+
+    if reset_params:
+        with db.cursor(target_db) as dcur:
+            if db._is_odoo(dcur):
+                db.reset_copy_config_parameters(dcur)
+                dcur.connection.commit()
+            else:
+                typer.echo(
+                    f"Warning: {target_db!r} is not an Odoo database; skipping parameter reset.",
+                    err=True,
+                )
+
+
+def _copy_filestore_step(
+    source: str,
+    dest: str,
+    *,
+    filestore: bool,
+    filestore_root: Path | None,
+    hardlink: bool,
+    force: bool,
+) -> None:
+    if not filestore:
+        return
+    if filestore_root is not None:
+        copied = db.copy_filestore(
+            filestore_root,
+            source,
+            dest,
+            hardlink=hardlink,
+            replace=force,
+        )
+        if copied:
+            typer.echo(f"Copied filestore {filestore_root / source} -> {filestore_root / dest}.")
+        else:
+            typer.echo(f"Source filestore {filestore_root / source} not found; skipping filestore copy.")
+    else:
+        typer.echo("No --instance, --config, or --filestore-dir provided; skipping filestore copy.")
+
+
+def _copy_finalize_handover(dest: str, target_owner: str | None, *, no_handover: bool) -> None:
+    if no_handover:
+        if target_owner is not None:
+            with db.admin_connect() as conn, conn.cursor() as cur:
+                db.grant_connect(cur, dest, target_owner)
+            with db.cursor(dest) as dcur:
+                db.grant_restore_create(dcur, dest, target_owner)
+                dcur.connection.commit()
+        return
+    with db.admin_connect() as conn, conn.cursor() as cur:
+        if target_owner is not None:
+            db.handover_database(cur, dest, target_owner)
+        else:
+            db.grant_public_connect(cur, dest)
+
+
+@app.command()
+def copy(
+    source: Annotated[str, typer.Argument(metavar="SOURCE")],
+    dest: Annotated[str, typer.Argument(metavar="DEST")],
+    instance: Annotated[
+        Path | None,
+        typer.Option("--instance", "-I", help="Odoo instance directory (resolves config/odoo.conf for filestore)."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to odoo.conf (resolves data_dir for filestore)."),
+    ] = None,
+    filestore_dir: Annotated[
+        Path | None,
+        typer.Option("--filestore-dir", help="Explicit filestore root directory (overrides data_dir/filestore)."),
+    ] = None,
+    role: Annotated[
+        str | None,
+        typer.Option("--role", help="PostgreSQL role to own the copy (default: preserve source database owner)."),
+    ] = None,
+    force_disconnect: Annotated[
+        bool,
+        typer.Option("--force-disconnect", "-f", help="Terminate active connections on SOURCE before copying."),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Drop DEST first if it already exists."),
+    ] = False,
+    unless_dest_exists: Annotated[
+        bool,
+        typer.Option("--unless-dest-exists", help="Exit 0 without error if DEST already exists."),
+    ] = False,
+    if_source_exists: Annotated[
+        bool,
+        typer.Option("--if-source-exists", help="Exit 0 without error if SOURCE does not exist."),
+    ] = False,
+    no_handover: Annotated[
+        bool,
+        typer.Option(
+            "--no-handover",
+            help="Leave DEST owned by operator with CONNECT to the target role only; finish with `odoo-db handover`.",
+        ),
+    ] = False,
+    reset_params: Annotated[
+        bool,
+        typer.Option(
+            "--reset-params/--no-reset-params",
+            help="Reset database.uuid, database.secret, enterprise_code, expiration params, "
+            "web.base.url, and web.base.url.freeze in SQL.",
+        ),
+    ] = True,
+    filestore: Annotated[
+        bool,
+        typer.Option(
+            "--filestore/--no-filestore",
+            help="Copy the filestore directory via rsync when a filestore root is known.",
+        ),
+    ] = True,
+    hardlink: Annotated[
+        bool,
+        typer.Option(
+            "--hardlink",
+            help="Hardlink filestore files via rsync --link-dest (instant and ~0 extra disk on same filesystem).",
+        ),
+    ] = False,
+):
+    """Clone an Odoo database (and optionally its filestore) preserving ownership without CREATEDB."""
+    if source == dest:
+        typer.echo(f"Error: source and destination database must be different ({source!r}).", err=True)
+        raise typer.Exit(1)
+    if role == "":
+        typer.echo("Error: --role must not be empty.", err=True)
+        raise typer.Exit(1)
+
+    filestore_root = _resolve_filestore_for_command(instance, config, filestore_dir, filestore=filestore)
+
+    with _handle_errors(dest):
+        dst_fs: Path | None = None
+        if filestore and filestore_root is not None:
+            db.filestore_db_path(filestore_root, source)
+            dst_fs = db.filestore_db_path(filestore_root, dest)
+
+        staging_db: str | None = None
+        with db.admin_connect() as conn, conn.cursor() as cur:
+            if not db.db_exists(cur, source):
+                if if_source_exists:
+                    typer.echo(f"Source database {source!r} does not exist; skipping (--if-source-exists).")
+                    return
+                typer.echo(f"Error: source database {source!r} does not exist.", err=True)
+                raise typer.Exit(1)
+
+            if role is not None and not db.role_exists(cur, role):
+                typer.echo(f"Error: PostgreSQL role {role!r} does not exist.", err=True)
+                raise typer.Exit(1)
+
+            source_owner = db.database_owner(cur, source)
+            target_owner: str | None = role if role is not None else source_owner
+            dest_exists = db.db_exists(cur, dest)
+
+            if dest_exists:
+                if unless_dest_exists:
+                    typer.echo(f"Destination database {dest!r} already exists; skipping (--unless-dest-exists).")
+                    return
+                if not force:
+                    typer.echo(
+                        f"Error: destination database {dest!r} already exists. Use --force to replace it.",
+                        err=True,
+                    )
+                    raise typer.Exit(1)
+
+            if dst_fs is not None and dst_fs.exists() and not force:
+                typer.echo(
+                    f"Error: destination filestore {dst_fs} already exists. "
+                    "Use --force to replace it or --no-filestore to skip.",
+                    err=True,
+                )
+                raise typer.Exit(1)
+
+            if force_disconnect:
+                terminated = db.terminate_connections(cur, source)
+                if terminated:
+                    typer.echo(f"Disconnected {terminated} session(s) from {source}.")
+
+            # Always clone isolated (operator-owned, PUBLIC CONNECT revoked).
+            # When replacing an existing DEST (--force), clone into a staging DB
+            # first so DEST stays intact if cloning or DB post-steps fail.
+            clone_target = db.temp_database_name(dest) if dest_exists else dest
+            if dest_exists:
+                staging_db = clone_target
+            typer.echo(f"Copying {source} -> {dest}...")
+            db.copy_database(cur, source, clone_target)
+            db.revoke_connect(cur, clone_target)
+
+        reassign_to = (
+            target_owner if (role is not None or (target_owner is not None and target_owner != source_owner)) else None
+        )
+        swapped = staging_db is None
+        try:
+            _copy_db_post_steps(
+                staging_db or dest,
+                reassign_to=reassign_to,
+                reset_params=reset_params,
+            )
+            if staging_db is not None:
+                with db.admin_connect() as conn, conn.cursor() as cur:
+                    db.drop_database_if_exists(cur, dest)
+                    db.rename_database(cur, staging_db, dest)
+                swapped = True
+            _copy_filestore_step(
+                source,
+                dest,
+                filestore=filestore,
+                filestore_root=filestore_root,
+                hardlink=hardlink,
+                force=force,
+            )
+            _copy_finalize_handover(dest, target_owner, no_handover=no_handover)
+        except Exception:
+            if not swapped and staging_db is not None:
+                with db.admin_connect() as conn, conn.cursor() as cur:
+                    db.drop_database_if_exists(cur, staging_db)
+            elif target_owner is not None:
+                _create_isolation_note(dest, target_owner)
+            raise
+
+        if no_handover and target_owner is not None:
+            typer.echo(
+                f"Copied {source} -> {dest} without handover (CONNECT granted to {target_owner} only; "
+                f"run `odoo-db handover {dest} --role {target_owner}` when ready)."
+            )
+        else:
+            owner_note = f" (owner: {target_owner})" if target_owner else ""
+            typer.echo(f"Copied {source} -> {dest}{owner_note}.")
+
+
+@app.command()
+def drop(
+    db_name: Annotated[str, typer.Argument(metavar="DB")],
+    if_exists: Annotated[
+        bool,
+        typer.Option("--if-exists", help="Exit 0 without error if the database does not exist."),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", "-f", help="Terminate active connections before dropping."),
+    ] = False,
+    instance: Annotated[
+        Path | None,
+        typer.Option("--instance", "-I", help="Odoo instance directory (resolves config/odoo.conf for filestore)."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to odoo.conf (resolves data_dir for filestore)."),
+    ] = None,
+    filestore_dir: Annotated[
+        Path | None,
+        typer.Option("--filestore-dir", help="Explicit filestore root directory (overrides data_dir/filestore)."),
+    ] = None,
+    filestore: Annotated[
+        bool,
+        typer.Option(
+            "--filestore/--no-filestore",
+            help="Remove the filestore directory when a filestore root is known.",
+        ),
+    ] = True,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip the interactive confirmation prompt."),
+    ] = False,
+):
+    """Drop an Odoo database (and optionally its filestore) without requiring CREATEDB on the instance role."""
+    filestore_root = _resolve_filestore_for_command(instance, config, filestore_dir, filestore=filestore)
+
+    with _handle_errors(db_name):
+        fs_target: Path | None = None
+        if filestore and filestore_root is not None:
+            fs_target = db.filestore_db_path(filestore_root, db_name)
+        with db.admin_connect() as conn, conn.cursor() as cur:
+            if not db.db_exists(cur, db_name):
+                if if_exists:
+                    typer.echo(f"Database {db_name!r} does not exist.")
+                    return
+                typer.echo(f"Error: database {db_name!r} does not exist.", err=True)
+                raise typer.Exit(1)
+            if not yes:
+                fs_note = f" and its filestore ({fs_target})" if fs_target is not None and fs_target.exists() else ""
+                if not typer.confirm(f"Drop database {db_name!r}{fs_note}?", default=False):
+                    typer.echo("Aborted.")
+                    raise typer.Exit(1)
+            db.drop_database(cur, db_name, force=force)
+
+        if filestore and filestore_root is not None and db.remove_filestore(filestore_root, db_name):
+            typer.echo(f"Removed filestore {filestore_root / db_name}.")
+
+        typer.echo(f"Dropped {db_name}.")
+
+
+# ---------------------------------------------------------------------------
 # check-passwords
 # ---------------------------------------------------------------------------
 

@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import base64
 import binascii
+import configparser
 import hashlib
 import logging
 import math
+import os
 import re
 import secrets
+import shutil
 import string
 import subprocess
 import tempfile
 import threading
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -4462,7 +4466,7 @@ def run_pg_dump(
     logger.debug("running: %s", " ".join(cmd))
     try:
         # argv[0] is a pg_dump path from pg_client; DB name / output path are the wrapper's whole point.
-        subprocess.run(cmd, check=True)  # noqa: S603
+        subprocess.run(cmd, check=True)  # noqa: S603  # noqa: S603
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
@@ -4725,3 +4729,697 @@ def check_weak_password(
         if _pbkdf2_verify(candidate, scheme, rounds, salt, digest):
             return reason
     return None
+
+
+# ---------------------------------------------------------------------------
+# instance config, filestore, create / copy / drop helpers
+# ---------------------------------------------------------------------------
+
+INSTANCE_CONFIG_CANDIDATES = ("odoo.conf", "server.conf", "dev.conf")
+
+
+@dataclass(frozen=True)
+class InstanceConfig:
+    """Resolved paths and relevant options from an Odoo instance directory / odoo.conf."""
+
+    config_path: Path | None
+    db_user: str | None
+    db_template: str | None
+    data_dir: Path | None
+    odoo_bin: Path | None
+    click_odoo_update: Path | None
+
+
+def _clean_conf_value(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    val = raw.strip()
+    if not val or val.lower() == "false":
+        return None
+    return val
+
+
+def parse_odoo_conf(config_path: Path) -> tuple[str | None, str | None, Path | None]:
+    """Read (db_user, db_template, data_dir) from an odoo.conf file."""
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(config_path, encoding="utf-8")
+    if not parser.has_section("options"):
+        return None, None, None
+    opts = parser["options"]
+    db_user = _clean_conf_value(opts.get("db_user"))
+    db_template = _clean_conf_value(opts.get("db_template"))
+    data_dir_raw = _clean_conf_value(opts.get("data_dir"))
+    data_dir = Path(data_dir_raw).expanduser() if data_dir_raw is not None else None
+    return db_user, db_template, data_dir
+
+
+def resolve_instance(
+    instance_dir: Path | None = None,
+    config_path: Path | None = None,
+) -> InstanceConfig:
+    """Resolve odoo.conf options and .venv/bin executables from an instance dir and/or config path."""
+    resolved_config = config_path
+    odoo_bin: Path | None = None
+    click_odoo_update: Path | None = None
+
+    if instance_dir is not None:
+        inst = instance_dir.expanduser()
+        if resolved_config is None:
+            for conf_name in INSTANCE_CONFIG_CANDIDATES:
+                candidate_conf = inst / "config" / conf_name
+                if candidate_conf.is_file():
+                    resolved_config = candidate_conf
+                    break
+        venv_bin = inst / ".venv" / "bin"
+        for name in ("odoo", "odoo-bin"):
+            candidate_bin = venv_bin / name
+            if candidate_bin.is_file():
+                odoo_bin = candidate_bin
+                break
+        candidate_update = venv_bin / "click-odoo-update"
+        if candidate_update.is_file():
+            click_odoo_update = candidate_update
+
+    db_user: str | None = None
+    db_template: str | None = None
+    data_dir: Path | None = None
+    if resolved_config is not None and resolved_config.is_file():
+        db_user, db_template, data_dir = parse_odoo_conf(resolved_config)
+
+    return InstanceConfig(
+        config_path=resolved_config,
+        db_user=db_user,
+        db_template=db_template,
+        data_dir=data_dir,
+        odoo_bin=odoo_bin,
+        click_odoo_update=click_odoo_update,
+    )
+
+
+def resolve_filestore_root(instance_cfg: InstanceConfig | None, filestore_dir: Path | None) -> Path | None:
+    if filestore_dir is not None:
+        return filestore_dir.expanduser()
+    if instance_cfg is not None and instance_cfg.data_dir is not None:
+        return instance_cfg.data_dir / "filestore"
+    return None
+
+
+def terminate_connections(cur: psycopg.Cursor, name: str) -> int:
+    """Terminate all other PostgreSQL backends connected to `name`. Returns count terminated."""
+    cur.execute(
+        "SELECT count(*) FROM ("
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+        "WHERE datname = %s AND pid <> pg_backend_pid()"
+        ") t",
+        (name,),
+    )
+    return int(_fetch_one(cur)[0])
+
+
+def drop_database(cur: psycopg.Cursor, name: str, *, force: bool = False) -> None:
+    """Drop `name`; with force=True terminate active connections first."""
+    if force:
+        drop_database_if_exists(cur, name)
+        return
+    cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name)))
+
+
+def create_empty_database(
+    cur: psycopg.Cursor,
+    name: str,
+    *,
+    template: str = "template1",
+    owner: str | None = None,
+) -> None:
+    """Create a fresh PostgreSQL database from `template` (default: template1).
+
+    Defaults to `template1` so databases inherit the server's provisioned
+    collation and extensions (pg_trgm, immutable unaccent, vector). When
+    `template0` is explicitly requested, sets ENCODING 'UTF8' and LC_COLLATE 'C'
+    to match Odoo's default template0 creation.
+    """
+    parts: list[sql.Composable] = [sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name))]
+    if owner is not None:
+        parts.append(sql.SQL("OWNER {}").format(sql.Identifier(owner)))
+    if template == "template0":
+        parts.append(sql.SQL("ENCODING 'UTF8' LC_COLLATE 'C'"))
+    parts.append(sql.SQL("TEMPLATE {}").format(sql.Identifier(template)))
+    cur.execute(sql.SQL(" ").join(parts))
+
+
+def template_encoding(cur: psycopg.Cursor, template: str) -> str | None:
+    """Return the character encoding name (e.g. 'UTF8') of `template`, or None if missing."""
+    cur.execute("SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = %s", (template,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def setup_odoo_extensions(
+    cur: psycopg.Cursor,
+    *,
+    odoo_major: int | None = None,
+) -> list[str]:
+    """Ensure pg_trgm, immutable unaccent, and available pgvector inside a new database.
+
+    Returns a list of non-fatal warning messages (e.g. missing pgvector on Odoo 19+).
+    """
+    warnings: list[str] = []
+    cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+    cur.execute("CREATE EXTENSION IF NOT EXISTS unaccent")
+    cur.execute(
+        "SELECT p.provolatile FROM pg_proc p "
+        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = 'public' AND p.proname = 'unaccent' "
+        "AND pg_get_function_identity_arguments(p.oid) = 'text'"
+    )
+    row = cur.fetchone()
+    if row is not None and row[0] != "i":
+        cur.execute("ALTER FUNCTION public.unaccent(text) IMMUTABLE")
+
+    cur.execute("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+    if cur.fetchone() is None:
+        cur.execute("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")
+        vector_available = cur.fetchone() is not None
+        if vector_available and is_superuser(cur):
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        elif odoo_major is not None and odoo_major >= 19:
+            if vector_available:
+                warnings.append(
+                    "pgvector ('vector') is available on the server but requires a superuser to install; skipping."
+                )
+            else:
+                warnings.append(
+                    "pgvector ('vector') is not installed on the PostgreSQL server; skipping "
+                    "(needed for the Odoo 19+ AI app)."
+                )
+    return warnings
+
+
+def copy_database(
+    cur: psycopg.Cursor,
+    source: str,
+    dest: str,
+    *,
+    owner: str | None = None,
+) -> None:
+    """Clone `source` into `dest` via CREATE DATABASE ... WITH TEMPLATE ... [OWNER ...]."""
+    if owner is not None:
+        cur.execute(
+            sql.SQL("CREATE DATABASE {} WITH TEMPLATE {} OWNER {}").format(
+                sql.Identifier(dest), sql.Identifier(source), sql.Identifier(owner)
+            )
+        )
+    else:
+        cur.execute(sql.SQL("CREATE DATABASE {} WITH TEMPLATE {}").format(sql.Identifier(dest), sql.Identifier(source)))
+
+
+def temp_database_name(base: str) -> str:
+    """Build a unique temporary database name <= 63 UTF-8 bytes derived from `base`."""
+    suffix = f"__tmp_{secrets.token_hex(4)}"
+    max_prefix_bytes = 63 - len(suffix)
+    prefix = base.encode("utf-8")[:max_prefix_bytes].decode("utf-8", errors="ignore")
+    return f"{prefix}{suffix}"
+
+
+def rename_database(cur: psycopg.Cursor, old_name: str, new_name: str) -> None:
+    """Rename PostgreSQL database `old_name` to `new_name`."""
+    cur.execute(sql.SQL("ALTER DATABASE {} RENAME TO {}").format(sql.Identifier(old_name), sql.Identifier(new_name)))
+
+
+def is_db_initialized(cur: psycopg.Cursor) -> bool:
+    """True when the database has ir_module_module and `base` is installed."""
+    if not _is_odoo(cur):
+        return False
+    cur.execute("SELECT 1 FROM ir_module_module WHERE name = 'base' AND state = 'installed'")
+    return cur.fetchone() is not None
+
+
+def missing_installed_modules(cur: psycopg.Cursor, modules: list[str]) -> list[str]:
+    """Return the subset of `modules` that are not in state `'installed'`."""
+    if not modules:
+        return []
+    cur.execute("SELECT name FROM ir_module_module WHERE name = ANY(%s) AND state = 'installed'", (modules,))
+    installed = {row[0] for row in cur.fetchall()}
+    return [m for m in modules if m not in installed]
+
+
+def is_db_empty(cur: psycopg.Cursor) -> bool:
+    """True when the database contains no user relations in non-system schemas."""
+    cur.execute(
+        "SELECT 1 FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
+        "AND n.nspname NOT LIKE 'pg_toast%' "
+        "AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') "
+        "LIMIT 1"
+    )
+    return cur.fetchone() is None
+
+
+def isolate_database(cur: psycopg.Cursor, name: str) -> None:
+    """Ensure `name` is owned by CURRENT_USER and PUBLIC CONNECT is revoked."""
+    cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO CURRENT_USER").format(sql.Identifier(name)))
+    revoke_connect(cur, name)
+
+
+def grant_public_connect(cur: psycopg.Cursor, name: str) -> None:
+    cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO PUBLIC").format(sql.Identifier(name)))
+
+
+def reassign_database_objects(cur: psycopg.Cursor, from_role: str | None, to_role: str) -> None:
+    """Transfer database-local objects to `to_role` in one transaction.
+
+    When `from_role` is given, only objects currently owned by `from_role` are
+    transferred. When `from_role` is None, all non-system, non-extension
+    database-local objects not already owned by `to_role` are transferred
+    (excluding the `public` schema, whose ownership is managed by PostgreSQL /
+    `pg_database_owner`). This handles copies of `--no-handover` databases where
+    `pg_database.datdba` is the operator while tables are owned by the instance
+    role.
+
+    Unlike `REASSIGN OWNED BY`, this never touches shared objects (other
+    databases or tablespaces). Extension-owned objects and table-owned
+    sequences (SERIAL / IDENTITY, which PostgreSQL transfers automatically with
+    their tables) are skipped.
+    """
+    if from_role is not None and from_role == to_role:
+        return
+    owner_role = from_role if from_role is not None else to_role
+    owner_op = "=" if from_role is not None else "<>"
+    with cur.connection.transaction():
+        # Non-system schemas
+        excluded_schemas = (
+            "('pg_catalog', 'information_schema')"
+            if from_role is not None
+            else "('pg_catalog', 'information_schema', 'public')"
+        )
+        cur.execute(
+            f"SELECT nspname FROM pg_namespace "  # noqa: S608
+            f"WHERE nspowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
+            f"AND nspname NOT IN {excluded_schemas} "
+            "AND nspname NOT LIKE 'pg_toast%%' AND nspname NOT LIKE 'pg_temp_%%'",
+            (owner_role,),
+        )
+        for (schema_name,) in cur.fetchall():
+            cur.execute(
+                sql.SQL("ALTER SCHEMA {} OWNER TO {}").format(sql.Identifier(schema_name), sql.Identifier(to_role))
+            )
+
+        # Relations (tables, partitioned tables, standalone sequences, views, matviews, foreign tables).
+        # Sequences linked to a table column (SERIAL / IDENTITY: deptype 'a' or 'i')
+        # cannot be altered independently and move automatically with their table.
+        rel_kinds: dict[str, sql.SQL] = {
+            "r": sql.SQL("TABLE"),
+            "p": sql.SQL("TABLE"),
+            "S": sql.SQL("SEQUENCE"),
+            "v": sql.SQL("VIEW"),
+            "m": sql.SQL("MATERIALIZED VIEW"),
+            "f": sql.SQL("FOREIGN TABLE"),
+        }
+        cur.execute(
+            f"SELECT n.nspname, c.relname, c.relkind FROM pg_class c "  # noqa: S608
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE c.relowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
+            "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+            "AND n.nspname NOT LIKE 'pg_toast%%' "
+            "AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f') "
+            "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e') "
+            "AND NOT ("
+            "  c.relkind = 'S' AND EXISTS ("
+            "    SELECT 1 FROM pg_depend d "
+            "    WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid "
+            "    AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')"
+            "  )"
+            ")",
+            (owner_role,),
+        )
+        for schema_name, rel_name, relkind in cur.fetchall():
+            cur.execute(
+                sql.SQL("ALTER {} {}.{} OWNER TO {}").format(
+                    rel_kinds[relkind],
+                    sql.Identifier(schema_name),
+                    sql.Identifier(rel_name),
+                    sql.Identifier(to_role),
+                )
+            )
+
+        # Non-extension routines (functions, procedures, aggregates)
+        proc_kinds: dict[str, sql.SQL] = {
+            "f": sql.SQL("FUNCTION"),
+            "w": sql.SQL("FUNCTION"),
+            "p": sql.SQL("PROCEDURE"),
+            "a": sql.SQL("AGGREGATE"),
+        }
+        if cur.connection.info.server_version >= 110000:
+            cur.execute(
+                f"SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), p.prokind "  # noqa: S608
+                "FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                f"WHERE p.proowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
+                "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+                "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')",
+                (owner_role,),
+            )
+            proc_rows = cur.fetchall()
+        else:
+            cur.execute(
+                f"SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), 'f' "  # noqa: S608
+                "FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                f"WHERE p.proowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
+                "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+                "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')",
+                (owner_role,),
+            )
+            proc_rows = cur.fetchall()
+        for schema_name, proc_name, identity_args, prokind in proc_rows:
+            kind_sql = proc_kinds.get(prokind, sql.SQL("FUNCTION"))
+            cur.execute(
+                sql.SQL("ALTER {} {}.{}({}) OWNER TO {}").format(
+                    kind_sql,
+                    sql.Identifier(schema_name),
+                    sql.Identifier(proc_name),
+                    sql.SQL(identity_args),
+                    sql.Identifier(to_role),
+                )
+            )
+
+        # User-defined types / domains (including standalone composite types where
+        # pg_class.relkind = 'c', while excluding table/view row types and extension types)
+        cur.execute(
+            f"SELECT n.nspname, t.typname, t.typtype FROM pg_type t "  # noqa: S608
+            "JOIN pg_namespace n ON n.oid = t.typnamespace "
+            "LEFT JOIN pg_class c ON c.oid = t.typrelid "
+            f"WHERE t.typowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
+            "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+            "AND ("
+            "  (t.typtype IN ('d', 'e', 'r') AND t.typrelid = 0) "
+            "  OR (t.typtype = 'c' AND c.relkind = 'c')"
+            ") "
+            "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e')",
+            (owner_role,),
+        )
+        for schema_name, type_name, typtype in cur.fetchall():
+            kind_sql = sql.SQL("DOMAIN") if typtype == "d" else sql.SQL("TYPE")
+            cur.execute(
+                sql.SQL("ALTER {} {}.{} OWNER TO {}").format(
+                    kind_sql,
+                    sql.Identifier(schema_name),
+                    sql.Identifier(type_name),
+                    sql.Identifier(to_role),
+                )
+            )
+
+
+def reset_copy_config_parameters(cur: psycopg.Cursor) -> dict[str, str]:
+    """Reset copy-sensitive ir_config_parameter rows directly in SQL.
+
+    Mirrors click-odoo-contrib's reset_config_parameters without needing an Odoo
+    Python runtime: generates fresh database.uuid and database.secret, resets
+    web.base.url to http://localhost:8069 (so get_base_url() never returns False
+    before an admin logs in), drops database.enterprise_code and
+    web.base.url.freeze, and resets expiration_reason/expiration_date.
+    """
+    new_uuid = str(uuid.uuid4())
+    new_secret = str(uuid.uuid4())
+    for key, value in (
+        ("database.uuid", new_uuid),
+        ("database.secret", new_secret),
+        ("web.base.url", "http://localhost:8069"),
+    ):
+        cur.execute(
+            "INSERT INTO ir_config_parameter (key, value) VALUES (%s, %s) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            (key, value),
+        )
+    cur.execute("DELETE FROM ir_config_parameter WHERE key IN ('database.enterprise_code', 'web.base.url.freeze')")
+    cur.execute(
+        "UPDATE ir_config_parameter SET value = 'copy' WHERE key = 'database.expiration_reason' AND value != 'demo'"
+    )
+    cur.execute(
+        "UPDATE ir_config_parameter SET value = (CURRENT_DATE + INTERVAL '2 month')::text "
+        "WHERE key = 'database.expiration_date'"
+    )
+    return {"uuid": new_uuid, "secret": new_secret}
+
+
+def filestore_db_path(filestore_root: Path, dbname: str) -> Path:
+    """Resolve `<filestore_root>/<dbname>` and verify it is a direct child of `filestore_root`."""
+    if not dbname or dbname in (".", "..") or "/" in dbname or "\\" in dbname or "\x00" in dbname:
+        message = f"Unsafe filestore database name: {dbname!r}"
+        raise ValueError(message)
+    root = filestore_root.expanduser().resolve()
+    candidate = (root / dbname).resolve()
+    if candidate.parent != root or candidate.name != dbname:
+        message = f"Filestore path for {dbname!r} escapes root {root}"
+        raise ValueError(message)
+    return candidate
+
+
+def copy_filestore(
+    filestore_root: Path,
+    source: str,
+    dest: str,
+    *,
+    hardlink: bool = False,
+    replace: bool = False,
+) -> bool:
+    """Copy `<filestore_root>/<source>` to `<filestore_root>/<dest>` using rsync.
+
+    Returns False if the source filestore directory does not exist.
+    Both paths are validated to be direct children of the resolved `filestore_root`.
+    """
+    src_dir = filestore_db_path(filestore_root, source)
+    dst_dir = filestore_db_path(filestore_root, dest)
+    if dst_dir.exists() and not replace:
+        message = f"Destination filestore already exists: {dst_dir}"
+        raise FileExistsError(message)
+    if not src_dir.is_dir():
+        if replace and dst_dir.exists():
+            shutil.rmtree(dst_dir)
+        return False
+    cmd = ["rsync", "-a", "--delete-delay"]
+    if hardlink:
+        # src_dir is already resolved to an absolute path so --link-dest works
+        # even when filestore_root was passed as a relative path.
+        cmd.append(f"--link-dest={src_dir}")
+    cmd.extend([f"{src_dir}/", str(dst_dir)])
+    subprocess.run(cmd, check=True)  # noqa: S603
+    return True
+
+
+def remove_filestore(filestore_root: Path, dbname: str) -> bool:
+    """Remove `<filestore_root>/<dbname>` if it exists. Returns True if removed."""
+    target = filestore_db_path(filestore_root, dbname)
+    if not target.exists():
+        return False
+    shutil.rmtree(target)
+    return True
+
+
+def parse_odoo_major(version_output: str) -> int | None:
+    """Extract the Odoo major version integer from `odoo --version` output."""
+    match = re.search(r"(?:saas~)?(\d+)\.\d+", version_output)
+    return int(match.group(1)) if match else None
+
+
+def detect_odoo_major(odoo_bin: Path) -> int | None:
+    """Run `<odoo_bin> --version` and parse the major version number."""
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [str(odoo_bin), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    return parse_odoo_major(proc.stdout or proc.stderr)
+
+
+def odoo_init_command(
+    odoo_bin: Path,
+    config_path: Path,
+    dbname: str,
+    modules: list[str],
+    *,
+    major: int | None,
+    demo: bool = False,
+    lang: str | None = None,
+    db_user: str | None = None,
+) -> list[str]:
+    """Build the offline Odoo init command handling Odoo <=18 vs 19+ demo flags."""
+    cmd = [
+        str(odoo_bin),
+        "-c",
+        str(config_path),
+        "-d",
+        dbname,
+        "-i",
+        ",".join(modules),
+        "--stop-after-init",
+        "--no-http",
+    ]
+    if db_user:
+        cmd.extend(["--db_user", db_user])
+    if lang:
+        cmd.append(f"--load-language={lang}")
+    if major is not None and major >= 19:
+        if demo:
+            cmd.append("--with-demo")
+    elif not demo:
+        cmd.append("--without-demo=all")
+    return cmd
+
+
+@contextmanager
+def config_with_db_user(config_path: Path, db_user: str):
+    """Yield a temporary copy of `config_path` with `db_user` overridden.
+
+    Used for tools like `click-odoo-update` that read `db_user` only from `-c`
+    and do not accept `--db_user` on the CLI.
+    """
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(config_path, encoding="utf-8")
+    if not parser.has_section("options"):
+        parser.add_section("options")
+    parser["options"]["db_user"] = db_user
+    with tempfile.NamedTemporaryFile("w", suffix=".conf", encoding="utf-8", delete=False) as tmp:
+        parser.write(tmp)
+        tmp_path = Path(tmp.name)
+    try:
+        yield tmp_path
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def run_odoo_command(cmd: list[str], *, stdin_text: str | None = None, extra_env: dict[str, str] | None = None) -> int:
+    """Run an Odoo CLI subprocess, optionally feeding stdin and extra env vars.
+
+    Strips `PGUSER` from the inherited environment so Odoo 19+ (where `PGUSER`
+    takes precedence over `db_user` in `odoo.conf`) and `click-odoo-update`
+    always honor the target role.
+    """
+    env = os.environ.copy()
+    env.pop("PGUSER", None)
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(cmd, input=stdin_text, text=True, env=env, check=False)  # noqa: S603
+    return proc.returncode
+
+
+_ODOO_SHELL_CONFIGURE_SCRIPT = """
+import os
+
+country_code = os.environ.get("_ODOO_DB_COUNTRY")
+admin_login = os.environ.get("_ODOO_DB_ADMIN_LOGIN")
+admin_password = os.environ.get("_ODOO_DB_ADMIN_PASSWORD")
+
+if country_code:
+    country = env["res.country"].search([("code", "=", country_code.upper())], limit=1)
+    if not country:
+        raise ValueError(f"Country code {country_code!r} not found in res.country")
+    company = env.ref("base.main_company")
+    vals = {"country_id": country.id}
+    if country.currency_id:
+        vals["currency_id"] = country.currency_id.id
+    company.write(vals)
+
+if admin_login or admin_password:
+    admin = env.ref("base.user_admin")
+    vals = {}
+    if admin_login:
+        vals["login"] = admin_login
+    if admin_password:
+        vals["password"] = admin_password
+    admin.write(vals)
+
+env.cr.commit()
+"""
+
+
+def generate_admin_password() -> str:
+    """Generate a URL-safe admin password (matching trobz-deploy's secrets.token_urlsafe(24))."""
+    return secrets.token_urlsafe(24)
+
+
+def configure_created_database(
+    odoo_bin: Path,
+    config_path: Path,
+    dbname: str,
+    *,
+    country: str | None = None,
+    admin_login: str | None = None,
+    admin_password: str | None = None,
+    db_user: str | None = None,
+) -> int:
+    """Apply country and/or admin user settings via `odoo shell` with secrets passed via env."""
+    extra_env: dict[str, str] = {}
+    if country:
+        extra_env["_ODOO_DB_COUNTRY"] = country
+    if admin_login:
+        extra_env["_ODOO_DB_ADMIN_LOGIN"] = admin_login
+    if admin_password:
+        extra_env["_ODOO_DB_ADMIN_PASSWORD"] = admin_password
+    cmd = [
+        str(odoo_bin),
+        "shell",
+        "-c",
+        str(config_path),
+        "-d",
+        dbname,
+        "--no-http",
+    ]
+    if db_user:
+        cmd.extend(["--db_user", db_user])
+    return run_odoo_command(cmd, stdin_text=_ODOO_SHELL_CONFIGURE_SCRIPT, extra_env=extra_env)
+
+
+def verify_created_database(
+    cur: psycopg.Cursor,
+    *,
+    modules: list[str],
+    demo: bool = False,
+    country: str | None = None,
+    admin_login: str | None = None,
+) -> list[str]:
+    """Verify post-create invariants directly in SQL. Returns a list of failure messages."""
+    if not _is_odoo(cur):
+        return ["ir_module_module table does not exist (database was not initialized)"]
+    failures: list[str] = []
+
+    if modules:
+        cur.execute("SELECT name, state FROM ir_module_module WHERE name = ANY(%s)", (modules,))
+        states = dict(cur.fetchall())
+        for mod in modules:
+            state = states.get(mod)
+            if state != "installed":
+                failures.append(f"module {mod!r} is not installed (state={state!r})")
+
+    if not demo:
+        cur.execute("SELECT count(*) FROM ir_module_module WHERE demo IS TRUE")
+        demo_count = int(_fetch_one(cur)[0])
+        if demo_count > 0:
+            failures.append(f"{demo_count} module(s) have demo data loaded despite --no-demo")
+
+    if country:
+        cur.execute(
+            "SELECT c.code "
+            "FROM res_company comp "
+            "JOIN res_partner p ON p.id = comp.partner_id "
+            "LEFT JOIN res_country c ON c.id = p.country_id "
+            "WHERE comp.id = 1"
+        )
+        row = cur.fetchone()
+        actual_code = row[0] if row else None
+        if not actual_code or actual_code.upper() != country.upper():
+            failures.append(f"main company country is {actual_code!r}, expected {country.upper()!r}")
+
+    if admin_login:
+        cur.execute("SELECT login FROM res_users WHERE id = 2")
+        row = cur.fetchone()
+        actual_login = row[0] if row else None
+        if actual_login != admin_login:
+            failures.append(f"admin login is {actual_login!r}, expected {admin_login!r}")
+
+    return failures

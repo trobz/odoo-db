@@ -54,6 +54,9 @@ $ odoo-db [OPTIONS] COMMAND [ARGS]...
 * `dump`: Dump an Odoo database using pg_dump custom...
 * `restore`: Restore a pg_dump backup into a new...
 * `handover`: Hand a restored database over to its role:...
+* `create`: Create and initialize a new Odoo database...
+* `copy`: Clone an Odoo database (and optionally its...
+* `drop`: Drop an Odoo database (and optionally its...
 * `check-passwords`: Detect active users whose password is...
 
 ## `odoo-db list`
@@ -551,6 +554,7 @@ $ odoo-db restore [OPTIONS] BACKUP
 * `-P, --password TEXT`: Password used with --reset-passwords (default: random 16 chars).
 * `--no-handover`: Stop before the handover (needs --role): the database stays owned by the operator, its objects by --role, CONNECT granted to --role only, so Odoo does not list it yet. Finish with `odoo-db handover`.
 * `--no-input`: Never prompt: on a pg_restore failure, keep the new database instead of asking whether to drop it.
+* `--pg-bin-dir PATH`: Directory of the pg_restore to run. Default: /usr/lib/postgresql/&lt;server major&gt;/bin when installed, else pg_restore from PATH.  \[env var: ODOO_DB_PG_BIN_DIR\]
 * `--help`: Show this message and exit.
 
 ## `odoo-db handover`
@@ -574,6 +578,101 @@ $ odoo-db handover [OPTIONS] DB
 **Options**:
 
 * `--role TEXT`: PostgreSQL role the database is handed over to.  \[required\]
+* `--help`: Show this message and exit.
+
+## `odoo-db create`
+
+Create and initialize a new Odoo database without requiring CREATEDB on the instance role.
+
+Splits database creation into two least-privileged steps:
+1. Operator superuser creates the PostgreSQL database (from db_template in config, else template1),
+   ensures extensions (pg_trgm, immutable unaccent, available vector), and isolates it from PUBLIC.
+2. Instance .venv/bin/odoo bootstraps the database offline as the unprivileged instance role,
+   verified in SQL before ownership is handed over.
+
+**Usage**:
+
+```console
+$ odoo-db create [OPTIONS] DB
+```
+
+**Arguments**:
+
+* `DB`: \[required\]
+
+**Options**:
+
+* `-I, --instance PATH`: Odoo instance directory (reads config/{odoo,server,dev}.conf and .venv/bin/ for odoo).  \[required\]
+* `-c, --config PATH`: Path to odoo.conf (default: &lt;instance&gt;/config/odoo.conf).
+* `--role TEXT`: PostgreSQL role to own the database (default: db_user from odoo.conf).
+* `-m, --modules TEXT`: Comma-separated modules to install during initial bootstrap.  \[default: base\]
+* `--bundle TEXT`: Project bundle module(s) (comma-separated) installed after --country / --admin-login setup.
+* `--demo / --no-demo`: Load Odoo demo data (off by default; translates --without-demo=all vs --with-demo by Odoo version).  \[default: no-demo\]
+* `--lang TEXT`: Language code to load during bootstrap (e.g. fr_FR).
+* `--country TEXT`: ISO 3166-1 alpha-2 country code for the main company (e.g. FR, VN).
+* `--admin-login TEXT`: Login to set on base.user_admin.  \[default: admin\]
+* `--admin-password TEXT`: Password for base.user_admin (prefer ODOO_DB_ADMIN_PASSWORD env var; generated if omitted).  \[env var: ODOO_DB_ADMIN_PASSWORD\]
+* `--template TEXT`: PostgreSQL template database (default: db_template from odoo.conf, else template1).
+* `--no-handover`: Stop before handover: keep DB operator-owned with CONNECT to role only so Odoo does not list it yet. Finish with `odoo-db handover`.
+* `--unless-exists`: Exit 0 without changes if the database already exists.
+* `--unless-initialized`: Exit 0 if the database already exists and is initialized; if it exists and is empty, initialize it.
+* `--compute-hashes / --no-compute-hashes`: Run click-odoo-update --only-compute-hashes after init when present in &lt;instance&gt;/.venv/bin/.  \[default: no-compute-hashes\]
+* `--help`: Show this message and exit.
+
+## `odoo-db copy`
+
+Clone an Odoo database (and optionally its filestore) preserving ownership without CREATEDB.
+
+**Usage**:
+
+```console
+$ odoo-db copy [OPTIONS] SOURCE DEST
+```
+
+**Arguments**:
+
+* `SOURCE`: \[required\]
+* `DEST`: \[required\]
+
+**Options**:
+
+* `-I, --instance PATH`: Odoo instance directory (resolves config/odoo.conf for filestore).
+* `-c, --config PATH`: Path to odoo.conf (resolves data_dir for filestore).
+* `--filestore-dir PATH`: Explicit filestore root directory (overrides data_dir/filestore).
+* `--role TEXT`: PostgreSQL role to own the copy (default: preserve source database owner).
+* `-f, --force-disconnect`: Terminate active connections on SOURCE before copying.
+* `--force`: Drop DEST first if it already exists.
+* `--unless-dest-exists`: Exit 0 without error if DEST already exists.
+* `--if-source-exists`: Exit 0 without error if SOURCE does not exist.
+* `--no-handover`: Leave DEST owned by operator with CONNECT to the target role only; finish with `odoo-db handover`.
+* `--reset-params / --no-reset-params`: Reset database.uuid, database.secret, enterprise_code, expiration params, web.base.url, and web.base.url.freeze in SQL.  \[default: reset-params\]
+* `--filestore / --no-filestore`: Copy the filestore directory via rsync when a filestore root is known.  \[default: filestore\]
+* `--hardlink`: Hardlink filestore files via rsync --link-dest (instant and ~0 extra disk on same filesystem).
+* `--help`: Show this message and exit.
+
+## `odoo-db drop`
+
+Drop an Odoo database (and optionally its filestore) without requiring CREATEDB on the instance role.
+
+**Usage**:
+
+```console
+$ odoo-db drop [OPTIONS] DB
+```
+
+**Arguments**:
+
+* `DB`: \[required\]
+
+**Options**:
+
+* `--if-exists`: Exit 0 without error if the database does not exist.
+* `-f, --force`: Terminate active connections before dropping.
+* `-I, --instance PATH`: Odoo instance directory (resolves config/odoo.conf for filestore).
+* `-c, --config PATH`: Path to odoo.conf (resolves data_dir for filestore).
+* `--filestore-dir PATH`: Explicit filestore root directory (overrides data_dir/filestore).
+* `--filestore / --no-filestore`: Remove the filestore directory when a filestore root is known.  \[default: filestore\]
+* `-y, --yes`: Skip the interactive confirmation prompt.
 * `--help`: Show this message and exit.
 
 ## `odoo-db check-passwords`

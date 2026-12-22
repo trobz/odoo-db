@@ -61,6 +61,9 @@ odoo-db [OPTIONS] COMMAND [DB]
 | `dump <db>` | Dump a database with `pg_dump` custom format (`-Fc`). Writes to `./<db>.pgdump` by default (`--file PATH` to override); `--force` overwrites; `--verbose` streams pg_dump progress. pg_dump writes `<file>.part`, renamed once it succeeded (removed on failure), so a dump in progress never looks finished to whoever lists the directory. The pg_dump run is `--pg-bin-dir DIR` (env `ODOO_DB_PG_BIN_DIR`), else `/usr/lib/postgresql/<server major>/bin/pg_dump` when installed, else `pg_dump` from PATH (Debian's wrapper would pick the newest client on a host with no local cluster). Subscriptions are left out with pg_dump 10+ unless `--subscriptions`: behind PgBouncer, pg_dump otherwise fails on `pg_subscription` for a non-superuser role |
 | `restore <backup>` | Restore a `pg_dump` file with `pg_restore` (`--no-owner -x`). Target DB defaults to the backup filename stem (`--db NAME` to override); `--role ROLE` assigns the restored database and application objects to ROLE, validates SET ROLE permission before dropping anything, and delays handover until restore/password reset succeed (see below); `--force` drops an existing DB first, terminating its open sessions; `--jobs N` parallelises restore; `--verbose` streams pg_restore progress. `--reset-passwords` sets every `res_users.password` to `--password PWD` (or a random 16-char one) after restore, stored as a pbkdf2-sha512 hash like core does (so `check-passwords` doesn't report it as `plaintext`) — only on Odoo DBs, otherwise warns and skips. `--no-handover` (with `--role`) stops before the handover: the database stays operator-owned, its objects owned by ROLE, CONNECT granted to ROLE only, so the instance's Odoo does not list it until `handover`. `--no-input` never prompts: on a pg_restore failure the new database is kept (for unattended runs) |
 | `handover <db> --role ROLE` | Hand a restored database over to ROLE: database owner ROLE and CONNECT to PUBLIC, in one transaction. The last step of `restore --role ROLE --no-handover`, run once the copy is neutralized or upgraded |
+| `create <db> --instance DIR` | Create and initialize a new Odoo database without requiring `CREATEDB` on the instance role. Resolves `config/{odoo,server,dev}.conf` (`db_user`, `db_template`) and `.venv/bin/odoo` from `--instance DIR`; creates an isolated database from `db_template` (default `template1`, inheriting provisioned collation and `pg_trgm`/`unaccent`/`vector`) and always ensures `pg_trgm`, immutable `unaccent`, and available `vector`, runs offline Odoo init as the instance role with demo data **off by default** (`--demo` to enable, translating `--without-demo=all` vs `--with-demo` across Odoo ≤18 and 19+), optionally sets `--country` / `--admin-login` (default `admin`; password via `ODOO_DB_ADMIN_PASSWORD` or generated with `secrets.token_urlsafe(24)` if omitted) and installs `--bundle`, verifies the result in SQL, and hands ownership over (`--no-handover` to keep isolated; `--unless-initialized` / `--unless-exists` for idempotency) |
+| `copy <src> <dst>` | Clone a database (`CREATE DATABASE ... WITH TEMPLATE`) preserving the source owner (or `--role ROLE`, transferring database-local object ownership) without requiring `CREATEDB` on the instance role. Supports `--force-disconnect` (`-f`), `--force` (clones to a staging DB first and only replaces `dst` after DB steps succeed), `--unless-dest-exists`, `--if-source-exists`, `--no-handover`, SQL reset of `database.uuid`/`database.secret`/`enterprise_code`/`expiration_*`/`web.base.url`/`web.base.url.freeze` (`--no-reset-params` to skip), and filestore copying via `rsync` when `--instance`/`-c`/`--filestore-dir` is given (`--hardlink` for `rsync --link-dest`, `--no-filestore` to skip) |
+| `drop <db>` | Drop a database (and optionally its filestore when `--instance`/`-c`/`--filestore-dir` is passed) without requiring `CREATEDB` on the instance role. Prompts for confirmation by default (`--yes`/`-y` to skip), and supports `--if-exists`, `--force` (`-f`, terminates active sessions), and `--no-filestore` |
 
 ## Examples
 
@@ -168,6 +171,18 @@ odoo-db restore /tmp/my_db.pgdump --db my_db_copy --role odoo-myinstance --force
 odoo-db restore /tmp/my_db.pgdump --db my_db_copy --role odoo-myinstance --force --no-handover --no-input
 psql -1 -v ON_ERROR_STOP=1 -d my_db_copy -f neutralize.sql
 odoo-db handover my_db_copy --role odoo-myinstance
+
+# Create a new database without CREATEDB on the instance role (demo off by default)
+odoo-db create my_project --instance /opt/odoo/odoo-myproject --lang fr_FR --country FR --bundle myproject_bundle
+
+# Create a dev database with demo data enabled
+odoo-db create my_project_demo --instance /opt/odoo/odoo-myproject --demo
+
+# Copy an existing database + filestore preserving its owner and resetting dbuuid
+odoo-db copy caravane_staging caravane_staging_roles --instance /opt/odoo/odoo-foodcoop18-staging --force-disconnect
+
+# Drop a database and its filestore (prompts for confirmation; pass -y to skip)
+odoo-db drop caravane_staging_roles --instance /opt/odoo/odoo-foodcoop18-staging --force --yes
 ```
 
 With `restore --role`, an empty role is rejected. The database stays owned by
