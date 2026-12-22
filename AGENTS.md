@@ -632,27 +632,43 @@ dump won't tell you):
   + `CREATE` to the instance role; resuming an existing DB requires
   `--unless-initialized`, verifies `is_db_empty`, and calls `isolate_database`)
   and Job 2 (runs `<instance>/.venv/bin/odoo` offline with `--no-http` as the
-  instance role, propagating `--role` via `--db_user` and a temp config for
-  `click-odoo-update`, translating `--demo`/`--no-demo` to `--without-demo=all`
-  on Odoo ≤18 vs `--with-demo` on 19+, demo **off** by default). Optional
-  `--country` / `--admin-login` (default `admin`) / `ODOO_DB_ADMIN_PASSWORD`
-  (auto-generated via `secrets.token_urlsafe(24)` and printed if omitted) run via `odoo shell`
+  instance role, always passing `--db_user <target_role>` and stripping
+  `PGUSER` in `run_odoo_command` so Odoo 19+'s `PGUSER > odoo.conf` precedence
+  and `click-odoo-update` never create objects under the wrong role, using a
+  temp config for `click-odoo-update` when `--role` overrides `db_user`, and
+  translating `--demo`/`--no-demo` to `--without-demo=all` on Odoo ≤18 vs
+  `--with-demo` on 19+, demo **off** by default). `--unless-initialized` also
+  rejects half-created databases where `base` is installed but requested
+  modules/bundle are missing or ownership was not handed over to `target_role`.
+  Optional `--country` / `--admin-login` (default `admin`) /
+  `ODOO_DB_ADMIN_PASSWORD` (auto-generated via `secrets.token_urlsafe(24)` and
+  printed immediately after `configure_created_database` succeeds so a later
+  bundle failure never hides the committed password) run via `odoo shell`
   passing secrets through env vars (never argv) *before* `--bundle`, then
-  `db.verify_created_database` checks `ir_module_module`, demo flag, country,
-  and admin login directly in SQL before calling `handover_database` (or
-  leaving isolated with `--no-handover`). `copy` rejects `source == dest` and
-  validates `--role` before `--force` may drop `dest`, preserves `source`'s
-  owner by default (`db.database_owner`), transfers database-local object
-  ownership (`reassign_database_objects`, never blanket `REASSIGN OWNED`) when
-  `--role` differs from `source`'s owner, resets `database.uuid`/
-  `database.secret`/`enterprise_code`/`expiration_*` directly in SQL
-  (`reset_copy_config_parameters`, no Odoo Python needed), and copies the
-  filestore via `rsync -a --delete-delay` (optional `--hardlink` for
-  `--link-dest`, with `filestore_db_path` preventing path traversal and
-  resolving `--link-dest` to an absolute path, replacing existing dest on
-  `--force`). `drop` validates `filestore_db_path`, prompts for confirmation
-  by default (`--yes`/`-y` to skip), wraps `db.drop_database(force=...)`, and
-  optionally removes the filestore.
+  `db.verify_created_database` checks `ir_module_module`, demo flag, country
+  (via `res_company.partner_id` -> `res_partner.country_id`, since
+  `res_company.country_id` is non-stored), and admin login directly in SQL
+  before calling `handover_database` (or leaving isolated with
+  `--no-handover`). `copy` rejects `source == dest`, validates `--instance`/
+  `--config`/`data_dir` (and `drop` does the same so typos or missing
+  `data_dir` never silently skip filestore handling), and validates `--role`
+  upfront. With `--force` when `dest` exists, `copy` clones into a staging DB
+  (`temp_database_name`, ≤63 UTF-8 bytes), runs DB-side post-steps there, and
+  only then drops `dest` and renames staging -> `dest` (cleaning up staging on
+  failure so `dest` stays intact if `source` has active connections or a step
+  fails). It preserves `source`'s owner by default (`db.database_owner`),
+  transfers all non-system, non-extension database-local objects to the target
+  role (`reassign_database_objects(dcur, None, target_owner)`, handling
+  `--no-handover` sources where `datdba` is the operator while tables are owned
+  by the instance role, never blanket `REASSIGN OWNED`), resets `database.uuid`/
+  `database.secret`/`enterprise_code`/`expiration_*`/`web.base.url`/
+  `web.base.url.freeze` directly in SQL (`reset_copy_config_parameters`, no
+  Odoo Python needed), and copies the filestore via `rsync -a --delete-delay`
+  (optional `--hardlink` for `--link-dest`, with `filestore_db_path` preventing
+  path traversal and resolving `--link-dest` to an absolute path, replacing
+  existing dest on `--force`). `drop` validates `filestore_db_path`, prompts
+  for confirmation by default (`--yes`/`-y` to skip), wraps
+  `db.drop_database(force=...)`, and optionally removes the filestore.
 - `bloat` uses a two-tier engine. **Estimate (always):** statistical guess
   from `pg_class` (`relpages`/`reltuples`) + `pg_stats` avg column widths — no
   extension, any role, but coarse and stale-stats-sensitive; per-row overhead

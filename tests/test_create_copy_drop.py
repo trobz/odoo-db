@@ -219,7 +219,9 @@ def create_env(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "cursor", lambda name: nullcontext(_FakeConn()))
     monkeypatch.setattr(db, "role_exists", lambda cur, role: True)
     monkeypatch.setattr(db, "db_exists", lambda cur, name: False)
+    monkeypatch.setattr(db, "database_owner", lambda cur, name: "odoo-demo")
     monkeypatch.setattr(db, "is_db_initialized", lambda cur: False)
+    monkeypatch.setattr(db, "missing_installed_modules", lambda cur, mods: [])
     monkeypatch.setattr(db, "is_db_empty", lambda cur: True)
     monkeypatch.setattr(db, "isolate_database", lambda cur, name: events.append(("isolate", name)))
     monkeypatch.setattr(
@@ -314,7 +316,7 @@ def test_create_country_admin_bundle_order(create_env):
         "country": "FR",
         "admin_login": "admin@example.com",
         "admin_password": "secret-from-env",
-        "db_user": None,
+        "db_user": "odoo-demo",
     }
     assert "Generated password" not in result.output
 
@@ -382,6 +384,130 @@ def test_create_idempotency_unless_initialized(create_env, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "already initialized" in result.output
     assert not events
+
+
+def test_create_unless_initialized_rejects_incomplete_or_unhanded_over_db(create_env, monkeypatch):
+    inst, events = create_env
+    monkeypatch.setattr(db, "db_exists", lambda cur, name: True)
+    monkeypatch.setattr(db, "is_db_initialized", lambda cur: True)
+
+    # Missing bundle module
+    monkeypatch.setattr(db, "missing_installed_modules", lambda cur, mods: ["myproject_bundle"])
+    res_missing = runner.invoke(
+        app,
+        ["create", "my_db", "--instance", str(inst), "--bundle", "myproject_bundle", "--unless-initialized"],
+    )
+    assert res_missing.exit_code == 1
+    assert "missing requested module(s): myproject_bundle" in res_missing.output
+    assert not events
+
+    # All modules installed, but DB is still operator-owned (not handed over)
+    monkeypatch.setattr(db, "missing_installed_modules", lambda cur, mods: [])
+    monkeypatch.setattr(db, "database_owner", lambda cur, name: "postgres")
+    res_isolated = runner.invoke(app, ["create", "my_db", "--instance", str(inst), "--unless-initialized"])
+    assert res_isolated.exit_code == 1
+    assert "owned by 'postgres', not 'odoo-demo'" in res_isolated.output
+    assert not events
+
+
+def test_create_always_passes_db_user_and_prints_password_before_bundle_failure(create_env, monkeypatch):
+    inst, events = create_env
+    call_count = 0
+
+    def fake_run_odoo(cmd, **kw):
+        nonlocal call_count
+        events.append(("run_odoo", cmd))
+        call_count += 1
+        return 0 if call_count == 1 else 1  # base succeeds, bundle fails
+
+    monkeypatch.setattr(db, "run_odoo_command", fake_run_odoo)
+    result = runner.invoke(app, ["create", "my_db", "--instance", str(inst), "--bundle", "myproject_bundle"])
+    assert result.exit_code == 1
+    run_cmds = [e[1] for e in events if e[0] == "run_odoo"]
+    # Even without --role, --db_user is explicitly passed to defeat PGUSER on Odoo 19+
+    assert run_cmds[0][run_cmds[0].index("--db_user") : run_cmds[0].index("--db_user") + 2] == [
+        "--db_user",
+        "odoo-demo",
+    ]
+    # Generated password was printed once configure succeeded, even though bundle failed afterwards
+    assert "Generated password for 'admin': generated-secret-token" in result.output
+    assert "Drop it with `odoo-db drop --force my_db` before re-running" in result.output
+
+
+def test_run_odoo_command_strips_pguser(monkeypatch):
+    monkeypatch.setenv("PGUSER", "postgres")
+    seen_env: dict[str, str] = {}
+
+    class _FakeProc:
+        returncode = 0
+
+    def fake_run(cmd, **kw):
+        seen_env.update(kw["env"])
+        return _FakeProc()
+
+    monkeypatch.setattr(db.subprocess, "run", fake_run)
+    assert db.run_odoo_command(["odoo", "--version"]) == 0
+    assert "PGUSER" not in seen_env
+
+
+def test_verify_created_database_country_joins_res_partner():
+    executed: list[str] = []
+
+    class FakeCur:
+        def __init__(self):
+            self._idx = 0
+
+        def execute(self, query, params=None):
+            executed.append(str(query))
+
+        def fetchall(self):
+            return [("base", "installed")]
+
+        def fetchone(self):
+            self._idx += 1
+            responses = [
+                (1,),  # _is_odoo -> to_regclass
+                (0,),  # demo count
+                ("FR",),  # country via res_partner
+                ("admin",),  # admin login
+            ]
+            return responses[self._idx - 1]
+
+    failures = db.verify_created_database(
+        cast(Any, FakeCur()),
+        modules=["base"],
+        demo=False,
+        country="FR",
+        admin_login="admin",
+    )
+    assert failures == []
+    country_queries = [q for q in executed if "res_company" in q]
+    assert len(country_queries) == 1
+    assert "JOIN res_partner" in country_queries[0]
+    assert "comp.country_id" not in country_queries[0]
+
+
+def test_reset_copy_config_parameters_clears_web_base_url_and_freeze():
+    executed: list[str] = []
+
+    class FakeCur:
+        def execute(self, query, params=None):
+            executed.append(str(query))
+
+    res = db.reset_copy_config_parameters(cast(Any, FakeCur()))
+    assert res["uuid"] and res["secret"]
+    delete_queries = [q for q in executed if q.startswith("DELETE FROM ir_config_parameter")]
+    assert len(delete_queries) == 1
+    assert "'database.enterprise_code'" in delete_queries[0]
+    assert "'web.base.url'" in delete_queries[0]
+    assert "'web.base.url.freeze'" in delete_queries[0]
+
+
+def test_temp_database_name_respects_pg_identifier_limit():
+    long_name = "a" * 80
+    tmp_name = db.temp_database_name(long_name)
+    assert len(tmp_name.encode("utf-8")) <= 63
+    assert "__tmp_" in tmp_name
 
 
 def test_create_resumes_existing_empty_db_only_with_unless_initialized_and_isolates(create_env, monkeypatch):
@@ -476,6 +602,8 @@ def copy_env(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "database_owner", lambda cur, name: "odoo-demo")
     monkeypatch.setattr(db, "terminate_connections", lambda cur, name: (events.append(("disconnect", name)), 2)[1])
     monkeypatch.setattr(db, "drop_database_if_exists", lambda cur, name: events.append(("drop", name)))
+    monkeypatch.setattr(db, "temp_database_name", lambda base: f"{base}__tmp_staging")
+    monkeypatch.setattr(db, "rename_database", lambda cur, old, new: events.append(("rename", old, new)))
     monkeypatch.setattr(db, "copy_database", lambda cur, src, dst, owner=None: events.append(("copy", src, dst, owner)))
     monkeypatch.setattr(db, "revoke_connect", lambda cur, name: events.append(("revoke", name)))
     monkeypatch.setattr(db, "grant_connect", lambda cur, name, role: events.append(("grant_connect", name, role)))
@@ -564,7 +692,7 @@ def test_copy_role_override_reassigns_objects(copy_env):
     assert events == [
         ("copy", "src_db", "dst_db", None),
         ("revoke", "dst_db"),
-        ("reassign", "odoo-demo", "other-role"),
+        ("reassign", None, "other-role"),
         "reset_params",
         ("handover", "dst_db", "other-role"),
     ]
@@ -623,9 +751,82 @@ def test_copy_force_replaces_existing_filestore(copy_env, monkeypatch):
     (stale_dir / "old_file").write_bytes(b"stale")
     result = runner.invoke(app, ["copy", "src_db", "dst_db", "--instance", str(inst), "--force"])
     assert result.exit_code == 0, result.output
-    assert ("drop", "dst_db") in events
+    # Clones into staging first, resets params, then drops dest and renames staging -> dest
+    assert events == [
+        ("copy", "src_db", "dst_db__tmp_staging", None),
+        ("revoke", "dst_db__tmp_staging"),
+        "reset_params",
+        ("drop", "dst_db"),
+        ("rename", "dst_db__tmp_staging", "dst_db"),
+        ("handover", "dst_db", "odoo-demo"),
+    ]
     assert not (stale_dir / "old_file").exists()
     assert (stale_dir / "blob").read_bytes() == b"data"
+
+
+def test_copy_force_preserves_dest_when_clone_or_post_step_fails(copy_env, monkeypatch):
+    inst, events = copy_env
+    monkeypatch.setattr(db, "db_exists", lambda cur, name: True)
+
+    # 1. Clone fails (e.g. source has active connections): dest is never dropped
+    def fail_copy(cur, src, dst, owner=None):
+        msg = "source database is being accessed by other users"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(db, "copy_database", fail_copy)
+    res_clone = runner.invoke(app, ["copy", "src_db", "dst_db", "--instance", str(inst), "--force", "--no-filestore"])
+    assert res_clone.exit_code == 1
+    assert ("drop", "dst_db") not in events
+
+    # 2. Clone succeeds into staging, post-step fails: staging is dropped, dest is untouched
+    events.clear()
+    monkeypatch.setattr(db, "copy_database", lambda cur, src, dst, owner=None: events.append(("copy", src, dst, owner)))
+
+    def fail_reset(cur):
+        msg = "param reset failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(db, "reset_copy_config_parameters", fail_reset)
+    res_post = runner.invoke(app, ["copy", "src_db", "dst_db", "--instance", str(inst), "--force", "--no-filestore"])
+    assert res_post.exit_code == 1
+    assert ("drop", "dst_db") not in events
+    assert ("drop", "dst_db__tmp_staging") in events
+
+
+def test_copy_and_drop_reject_invalid_instance_config_and_missing_data_dir(copy_env, tmp_path):
+    _, events = copy_env
+
+    # Typo in --instance
+    bad_inst = tmp_path / "does-not-exist"
+    for cmd in (
+        ["copy", "src_db", "dst_db", "--instance", str(bad_inst)],
+        ["drop", "src_db", "--instance", str(bad_inst), "--yes"],
+    ):
+        res = runner.invoke(app, cmd)
+        assert res.exit_code == 1
+        assert "instance directory not found" in res.output
+
+    # Missing -c file
+    bad_conf = tmp_path / "missing.conf"
+    for cmd in (
+        ["copy", "src_db", "dst_db", "-c", str(bad_conf)],
+        ["drop", "src_db", "-c", str(bad_conf), "--yes"],
+    ):
+        res = runner.invoke(app, cmd)
+        assert res.exit_code == 1
+        assert "config file not found" in res.output
+
+    # Valid config without data_dir
+    no_data_dir_conf = tmp_path / "no_data_dir.conf"
+    no_data_dir_conf.write_text("[options]\ndb_user = odoo-demo\n", encoding="utf-8")
+    for cmd in (
+        ["copy", "src_db", "dst_db", "-c", str(no_data_dir_conf)],
+        ["drop", "src_db", "-c", str(no_data_dir_conf), "--yes"],
+    ):
+        res = runner.invoke(app, cmd)
+        assert res.exit_code == 1
+        assert "data_dir is not configured" in res.output
+    assert not events
 
 
 def test_drop_rejects_path_traversal_before_dropping(monkeypatch, tmp_path):
@@ -708,11 +909,13 @@ def test_live_reassign_database_objects_handles_serial_and_standalone_sequences(
     suffix = secrets.token_hex(6)
     src_role = f"odoo_db_src_{suffix}"
     dst_role = f"odoo_db_dst_{suffix}"
+    dst_role2 = f"odoo_db_dst2_{suffix}"
     dbname = f"odoo_db_reassign_{suffix}"
 
     with db.admin_connect() as conn, conn.cursor() as cur:
         cur.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(src_role)))
         cur.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(dst_role)))
+        cur.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(dst_role2)))
         db.create_empty_database(cur, dbname, template="template1", owner=src_role)
 
     try:
@@ -759,8 +962,23 @@ def test_live_reassign_database_objects_handles_serial_and_standalone_sequences(
                 "WHERE n.nspname = 'public' AND t.typname = 'sample_comp'"
             )
             assert dict(cur.fetchall()) == {"sample_comp": dst_role}
+
+            # Now test from_role=None (simulates copying a --no-handover DB where DB owner != table owner)
+            db.reassign_database_objects(cur, None, dst_role2)
+            cur.execute(
+                "SELECT c.relname, pg_get_userbyid(c.relowner) FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'public' AND c.relname IN ('sample', 'sample_id_seq', 'standalone_seq', 'sample_v')"
+            )
+            assert dict(cur.fetchall()) == {
+                "sample": dst_role2,
+                "sample_id_seq": dst_role2,
+                "standalone_seq": dst_role2,
+                "sample_v": dst_role2,
+            }
     finally:
         with db.admin_connect() as conn, conn.cursor() as cur:
             db.drop_database_if_exists(cur, dbname)
             cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(src_role)))
             cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(dst_role)))
+            cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(dst_role2)))

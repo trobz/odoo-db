@@ -4933,12 +4933,34 @@ def copy_database(
         cur.execute(sql.SQL("CREATE DATABASE {} WITH TEMPLATE {}").format(sql.Identifier(dest), sql.Identifier(source)))
 
 
+def temp_database_name(base: str) -> str:
+    """Build a unique temporary database name <= 63 UTF-8 bytes derived from `base`."""
+    suffix = f"__tmp_{secrets.token_hex(4)}"
+    max_prefix_bytes = 63 - len(suffix)
+    prefix = base.encode("utf-8")[:max_prefix_bytes].decode("utf-8", errors="ignore")
+    return f"{prefix}{suffix}"
+
+
+def rename_database(cur: psycopg.Cursor, old_name: str, new_name: str) -> None:
+    """Rename PostgreSQL database `old_name` to `new_name`."""
+    cur.execute(sql.SQL("ALTER DATABASE {} RENAME TO {}").format(sql.Identifier(old_name), sql.Identifier(new_name)))
+
+
 def is_db_initialized(cur: psycopg.Cursor) -> bool:
     """True when the database has ir_module_module and `base` is installed."""
     if not _is_odoo(cur):
         return False
     cur.execute("SELECT 1 FROM ir_module_module WHERE name = 'base' AND state = 'installed'")
     return cur.fetchone() is not None
+
+
+def missing_installed_modules(cur: psycopg.Cursor, modules: list[str]) -> list[str]:
+    """Return the subset of `modules` that are not in state `'installed'`."""
+    if not modules:
+        return []
+    cur.execute("SELECT name FROM ir_module_module WHERE name = ANY(%s) AND state = 'installed'", (modules,))
+    installed = {row[0] for row in cur.fetchall()}
+    return [m for m in modules if m not in installed]
 
 
 def is_db_empty(cur: psycopg.Cursor) -> bool:
@@ -4964,24 +4986,39 @@ def grant_public_connect(cur: psycopg.Cursor, name: str) -> None:
     cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO PUBLIC").format(sql.Identifier(name)))
 
 
-def reassign_database_objects(cur: psycopg.Cursor, from_role: str, to_role: str) -> None:
-    """Transfer database-local objects owned by `from_role` to `to_role` in one transaction.
+def reassign_database_objects(cur: psycopg.Cursor, from_role: str | None, to_role: str) -> None:
+    """Transfer database-local objects to `to_role` in one transaction.
+
+    When `from_role` is given, only objects currently owned by `from_role` are
+    transferred. When `from_role` is None, all non-system, non-extension
+    database-local objects not already owned by `to_role` are transferred
+    (excluding the `public` schema, whose ownership is managed by PostgreSQL /
+    `pg_database_owner`). This handles copies of `--no-handover` databases where
+    `pg_database.datdba` is the operator while tables are owned by the instance
+    role.
 
     Unlike `REASSIGN OWNED BY`, this never touches shared objects (other
-    databases or tablespaces) owned by `from_role`. Extension-owned objects and
-    table-owned sequences (SERIAL / IDENTITY, which PostgreSQL transfers
-    automatically with their tables) are skipped.
+    databases or tablespaces). Extension-owned objects and table-owned
+    sequences (SERIAL / IDENTITY, which PostgreSQL transfers automatically with
+    their tables) are skipped.
     """
-    if from_role == to_role:
+    if from_role is not None and from_role == to_role:
         return
+    owner_role = from_role if from_role is not None else to_role
+    owner_op = "=" if from_role is not None else "<>"
     with cur.connection.transaction():
-        # Non-system schemas owned by from_role
+        # Non-system schemas
+        excluded_schemas = (
+            "('pg_catalog', 'information_schema')"
+            if from_role is not None
+            else "('pg_catalog', 'information_schema', 'public')"
+        )
         cur.execute(
-            "SELECT nspname FROM pg_namespace "
-            "WHERE nspowner = (SELECT oid FROM pg_roles WHERE rolname = %s) "
-            "AND nspname NOT IN ('pg_catalog', 'information_schema') "
+            f"SELECT nspname FROM pg_namespace "  # noqa: S608
+            f"WHERE nspowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
+            f"AND nspname NOT IN {excluded_schemas} "
             "AND nspname NOT LIKE 'pg_toast%%' AND nspname NOT LIKE 'pg_temp_%%'",
-            (from_role,),
+            (owner_role,),
         )
         for (schema_name,) in cur.fetchall():
             cur.execute(
@@ -5000,9 +5037,9 @@ def reassign_database_objects(cur: psycopg.Cursor, from_role: str, to_role: str)
             "f": sql.SQL("FOREIGN TABLE"),
         }
         cur.execute(
-            "SELECT n.nspname, c.relname, c.relkind FROM pg_class c "
+            f"SELECT n.nspname, c.relname, c.relkind FROM pg_class c "  # noqa: S608
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE c.relowner = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+            f"WHERE c.relowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
             "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
             "AND n.nspname NOT LIKE 'pg_toast%%' "
             "AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f') "
@@ -5014,7 +5051,7 @@ def reassign_database_objects(cur: psycopg.Cursor, from_role: str, to_role: str)
             "    AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')"
             "  )"
             ")",
-            (from_role,),
+            (owner_role,),
         )
         for schema_name, rel_name, relkind in cur.fetchall():
             cur.execute(
@@ -5035,24 +5072,24 @@ def reassign_database_objects(cur: psycopg.Cursor, from_role: str, to_role: str)
         }
         if cur.connection.info.server_version >= 110000:
             cur.execute(
-                "SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), p.prokind "
+                f"SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), p.prokind "  # noqa: S608
                 "FROM pg_proc p "
                 "JOIN pg_namespace n ON n.oid = p.pronamespace "
-                "WHERE p.proowner = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+                f"WHERE p.proowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
                 "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
                 "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')",
-                (from_role,),
+                (owner_role,),
             )
             proc_rows = cur.fetchall()
         else:
             cur.execute(
-                "SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), 'f' "
+                f"SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), 'f' "  # noqa: S608
                 "FROM pg_proc p "
                 "JOIN pg_namespace n ON n.oid = p.pronamespace "
-                "WHERE p.proowner = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+                f"WHERE p.proowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
                 "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
                 "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')",
-                (from_role,),
+                (owner_role,),
             )
             proc_rows = cur.fetchall()
         for schema_name, proc_name, identity_args, prokind in proc_rows:
@@ -5070,17 +5107,17 @@ def reassign_database_objects(cur: psycopg.Cursor, from_role: str, to_role: str)
         # User-defined types / domains (including standalone composite types where
         # pg_class.relkind = 'c', while excluding table/view row types and extension types)
         cur.execute(
-            "SELECT n.nspname, t.typname, t.typtype FROM pg_type t "
+            f"SELECT n.nspname, t.typname, t.typtype FROM pg_type t "  # noqa: S608
             "JOIN pg_namespace n ON n.oid = t.typnamespace "
             "LEFT JOIN pg_class c ON c.oid = t.typrelid "
-            "WHERE t.typowner = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+            f"WHERE t.typowner {owner_op} (SELECT oid FROM pg_roles WHERE rolname = %s) "
             "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
             "AND ("
             "  (t.typtype IN ('d', 'e', 'r') AND t.typrelid = 0) "
             "  OR (t.typtype = 'c' AND c.relkind = 'c')"
             ") "
             "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e')",
-            (from_role,),
+            (owner_role,),
         )
         for schema_name, type_name, typtype in cur.fetchall():
             kind_sql = sql.SQL("DOMAIN") if typtype == "d" else sql.SQL("TYPE")
@@ -5099,7 +5136,8 @@ def reset_copy_config_parameters(cur: psycopg.Cursor) -> dict[str, str]:
 
     Mirrors click-odoo-contrib's reset_config_parameters without needing an Odoo
     Python runtime: generates fresh database.uuid and database.secret, drops
-    database.enterprise_code, and resets expiration_reason/expiration_date.
+    database.enterprise_code, web.base.url, and web.base.url.freeze, and resets
+    expiration_reason/expiration_date.
     """
     new_uuid = str(uuid.uuid4())
     new_secret = str(uuid.uuid4())
@@ -5109,7 +5147,10 @@ def reset_copy_config_parameters(cur: psycopg.Cursor) -> dict[str, str]:
             "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
             (key, value),
         )
-    cur.execute("DELETE FROM ir_config_parameter WHERE key = 'database.enterprise_code'")
+    cur.execute(
+        "DELETE FROM ir_config_parameter "
+        "WHERE key IN ('database.enterprise_code', 'web.base.url', 'web.base.url.freeze')"
+    )
     cur.execute(
         "UPDATE ir_config_parameter SET value = 'copy' WHERE key = 'database.expiration_reason' AND value != 'demo'"
     )
@@ -5251,8 +5292,14 @@ def config_with_db_user(config_path: Path, db_user: str):
 
 
 def run_odoo_command(cmd: list[str], *, stdin_text: str | None = None, extra_env: dict[str, str] | None = None) -> int:
-    """Run an Odoo CLI subprocess, optionally feeding stdin and extra env vars."""
+    """Run an Odoo CLI subprocess, optionally feeding stdin and extra env vars.
+
+    Strips `PGUSER` from the inherited environment so Odoo 19+ (where `PGUSER`
+    takes precedence over `db_user` in `odoo.conf`) and `click-odoo-update`
+    always honor the target role.
+    """
     env = os.environ.copy()
+    env.pop("PGUSER", None)
     if extra_env:
         env.update(extra_env)
     proc = subprocess.run(cmd, input=stdin_text, text=True, env=env, check=False)  # noqa: S603
@@ -5355,7 +5402,11 @@ def verify_created_database(
 
     if country:
         cur.execute(
-            "SELECT c.code FROM res_company comp LEFT JOIN res_country c ON c.id = comp.country_id WHERE comp.id = 1"
+            "SELECT c.code "
+            "FROM res_company comp "
+            "JOIN res_partner p ON p.id = comp.partner_id "
+            "LEFT JOIN res_country c ON c.id = p.country_id "
+            "WHERE comp.id = 1"
         )
         row = cur.fetchone()
         actual_code = row[0] if row else None

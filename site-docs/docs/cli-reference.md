@@ -645,7 +645,7 @@ $ odoo-db copy [OPTIONS] SOURCE DEST
 * `--unless-dest-exists`: Exit 0 without error if DEST already exists.
 * `--if-source-exists`: Exit 0 without error if SOURCE does not exist.
 * `--no-handover`: Leave DEST owned by operator with CONNECT to the target role only; finish with `odoo-db handover`.
-* `--reset-params / --no-reset-params`: Reset database.uuid, database.secret, enterprise_code, and expiration params in SQL.  \[default: reset-params\]
+* `--reset-params / --no-reset-params`: Reset database.uuid, database.secret, enterprise_code, expiration params, web.base.url, and web.base.url.freeze in SQL.  \[default: reset-params\]
 * `--filestore / --no-filestore`: Copy the filestore directory via rsync when a filestore root is known.  \[default: filestore\]
 * `--hardlink`: Hardlink filestore files via rsync --link-dest (instant and ~0 extra disk on same filesystem).
 * `--help`: Show this message and exit.
